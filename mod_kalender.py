@@ -320,25 +320,6 @@ def _absender() -> tuple:
 
 # ── SOLL-Stand aus Belegen/Terminen ───────────────────────────────────────────
 _BAHN_WORT = re.compile(r"\b(bahn|train|zug|sncf|ice|tgv|railjet)\b", re.I)
-# v3.69: Lufthansa Express Rail – ICE-Züge mit LH-Flugnummer (LH 3400–3499) zum Flughafen Frankfurt.
-# Erkennung über Flugnummer, Bahnhofs-IATA-Code, „Hbf/Bahnhof“ im Ortsnamen oder „Express Rail“ im Anbieter.
-_EXPRESS_RAIL_NR = re.compile(r"^LH0?34\d\d$")
-_EXPRESS_RAIL_IATA = {"XHJ", "AGY", "ZBA", "QPP", "DHC", "DTZ", "XIR", "QDU", "XIU", "ESZ", "QKL", "XIT",
-                      "MHJ", "ZMU", "MKF", "ZAQ", "ZPE", "ZPY", "ZWS", "QUL", "ZQU", "QWU"}
-_BAHNHOF_WORT = re.compile(r"(hbf|hauptbahnhof|bahnhof|express\s*rail|airrail)", re.I)
-
-
-def _ist_express_rail(s: dict, nr: str) -> bool:
-    """True, wenn ein als Flug gebuchtes Segment in Wahrheit ein Lufthansa-Express-Rail-Zug ist."""
-    if _EXPRESS_RAIL_NR.match(nr or ""):
-        return True
-    for f in ("von_iata", "nach_iata"):
-        if str(s.get(f) or "").strip().upper() in _EXPRESS_RAIL_IATA:
-            return True
-    for f in ("von_ort", "nach_ort", "transport_name"):
-        if _BAHNHOF_WORT.search(str(s.get(f) or "")):
-            return True
-    return False
 
 
 def _zusatz(wert, art) -> str:
@@ -364,9 +345,6 @@ def _segment_ereignisse(beleg: dict, ankuenfte: list, probleme: list) -> list:
         if art not in ("Flug", "Bahn"):
             continue
         nr = re.sub(r"\s+", "", str(s.get("transport_nummer") or "")).upper()
-        schluessel_art = art                                 # Schlüssel bleibt gleich -> Outlook aktualisiert statt neu
-        if art == "Flug" and _ist_express_rail(s, nr):
-            art = "Bahn"
         marke = "Beleg #%s Segment %d" % (beleg.get("id"), idx + 1)
         d_ab = _datum(s.get("abreise_datum"))
         naiv_ab = _lokal(d_ab, s.get("abreise_zeit"))
@@ -394,7 +372,7 @@ def _segment_ereignisse(beleg: dict, ankuenfte: list, probleme: list) -> list:
             utc_an = utc_ab + timedelta(hours=2)
             naiv_an = None
         von, nach = s.get("von_ort") or s.get("von_iata") or "?", s.get("nach_ort") or s.get("nach_iata") or "?"
-        schluessel = "%s|%s|%s" % (schluessel_art.lower(), nr or ("%s-%s" % (von, nach)).upper(), d_ab.isoformat())
+        schluessel = "%s|%s|%s" % (art.lower(), nr or ("%s-%s" % (von, nach)).upper(), d_ab.isoformat())
         out.append({
             "schluessel": schluessel, "art": art, "nummer": str(s.get("transport_nummer") or "").strip(),
             "gesellschaft": str(s.get("transport_name") or "").strip(),
@@ -894,9 +872,11 @@ def _uid(code: str, kuerzel: str, schluessel: str) -> str:
     return "rk-%s-%s-%s@%s" % (code, kuerzel, h, UID_DOMAIN)
 
 
-_FELD_NAMEN = {"summary": "Titel", "start_text": "Beginn", "start": "Beginn (UTC)", "ende": "Ende (UTC)",
-               "location": "Ort", "ganztag": "Ganztägig", "anzahl": "Anzahl Tage", "tage": "Tage",
-               "ausnahmen": "Ausnahmen", "abweichungen": "Abweichende Tage", "serie": "Serie"}
+# v3.73: Zeilen, die nur Textbausteine oder abgeleitete Angaben sind. Ändert sich nur so eine Zeile (z. B. nach einem
+# App-Update), ist das für die Kollegen keine Änderung des Termins – es geht dann keine Aktualisierung raus.
+_BAUSTEIN_ZEILEN = ("Reise:", "Alle Zeiten", "Bei Änderungen der Buchung", "Hinweis:", "Karte:",
+                    "Teil der Terminserie")
+_ZEILE_LABEL = re.compile(r"^([A-Za-zÄÖÜäöüß][^:\n]{0,24}):\s+(.+)$")
 
 
 def _kurz(wert, n: int = 110) -> str:
@@ -905,29 +885,127 @@ def _kurz(wert, n: int = 110) -> str:
     return t if len(t) <= n else t[:n - 1] + "…"
 
 
+def _inhaltszeilen(text) -> list:
+    """Zeilen der Beschreibung: Leerzeichen-Unterschiede eingeebnet, reine Textbausteine weggelassen."""
+    out = []
+    for z in str(text or "").split("\n"):
+        s = " ".join(z.split())
+        if s and not s.startswith(_BAUSTEIN_ZEILEN):
+            out.append(s)
+    return out
+
+
+def _kern(a: str, b: str) -> tuple:
+    """Kürzt zwei ähnliche Werte auf den geänderten Teil plus ein Wort Zusammenhang, damit man die Änderung sofort sieht:
+    „Mi 18.11.2026, 06:20 – Cancún“ / „Mi 18.11.2026, 07:05 – Cancún“ wird zu „18.11.2026, 06:20“ / „18.11.2026, 07:05“."""
+    ta, tb = a.split(), b.split()
+    n = min(len(ta), len(tb))
+    i = 0
+    while i < n and ta[i] == tb[i]:
+        i += 1
+    j = 0
+    while j < n - i and ta[len(ta) - 1 - j] == tb[len(tb) - 1 - j]:
+        j += 1
+    da, db = ta[i:len(ta) - j], tb[i:len(tb) - j]
+    if not da or not db:                                     # nur eingefügt/entfallen: ganze Werte zeigen
+        return a, b
+    if i > 0:
+        da, db = [ta[i - 1]] + da, [tb[i - 1]] + db
+    return " ".join(da), " ".join(db)
+
+
+def _zeitraum_text(inh: dict) -> str:
+    """Lesbarer Zeitraum eines gespeicherten Einladungsinhalts (Berliner Zeit) – nur für den Notfall-Hinweis „Zeit“."""
+    try:
+        if inh.get("ganztag"):
+            d0 = date.fromisoformat(str(inh["start"])[:10])
+            d1 = date.fromisoformat(str(inh["ende"])[:10]) - timedelta(days=1)
+            return d0.strftime("%d.%m.%Y") + ((" – " + d1.strftime("%d.%m.%Y")) if d1 > d0 else "")
+        if inh.get("serie"):                                 # Serien-Zeiten stehen schon in Berliner Ortszeit
+            s0, e0 = datetime.fromisoformat(str(inh["start"])[:19]), datetime.fromisoformat(str(inh["ende"])[:19])
+            return "%s – %s" % (s0.strftime("%d.%m.%Y %H:%M"), e0.strftime("%H:%M"))
+        return "%s – %s" % (_utc_zu_berlin_text(inh["start"]), _utc_zu_berlin_text(inh["ende"]))
+    except Exception:
+        return _kurz(inh.get("start"))
+
+
+def _ohne_kuerzel(titel) -> str:
+    """Titel ohne vorangestellte Reisenummer („26-030 · 🚆 541 …“ → „🚆 541 …“)."""
+    return re.sub(r"^\s*\d{2}-\d{3,}\s*·\s*", "", str(titel or "")).strip()
+
+
 def aenderungen_ermitteln(alt: dict | None, neu: dict) -> list:
-    """v3.68: Lesbare Liste, was sich zwischen der zuletzt gesendeten und der neuen Einladung geändert hat
-    (steht in der Aktualisierungs-Mail, damit sofort klar ist, ob und was sich wirklich geändert hat)."""
+    """Lesbare Liste dessen, was sich zwischen der zuletzt gesendeten und der neuen Einladung für die Kollegen geändert hat
+    (z. B. „Abflug: 18.11.2026, 06:20 → 18.11.2026, 07:05“). LEER = nichts Inhaltliches (nur Textbausteine,
+    Erinnerungszeit, Leerzeichen) – dann wird keine Aktualisierung gesendet."""
     if not alt:
         return []
     out = []
-    for k in ("summary", "start_text", "start", "ende", "location", "ganztag", "serie", "anzahl", "tage",
-              "ausnahmen", "abweichungen"):
-        if alt.get(k) != neu.get(k):
-            out.append("%s: %s → %s" % (_FELD_NAMEN.get(k, k), _kurz(alt.get(k)), _kurz(neu.get(k))))
-    a_zeilen, n_zeilen = str(alt.get("description") or "").split("\n"), str(neu.get("description") or "").split("\n")
-    weg = [x for x in a_zeilen if x.strip() and x not in n_zeilen]
-    neu_z = [x for x in n_zeilen if x.strip() and x not in a_zeilen]
-    for i in range(max(len(weg), len(neu_z))):
-        a = weg[i] if i < len(weg) else None
-        b = neu_z[i] if i < len(neu_z) else None
-        if a is not None and b is not None:
-            out.append("Text: „%s“ → „%s“" % (_kurz(a), _kurz(b)))
-        elif a is not None:
-            out.append("Text entfallen: „%s“" % _kurz(a))
+    if _ohne_kuerzel(alt.get("summary")) != _ohne_kuerzel(neu.get("summary")):   # Reisenummer vorn (seit v3.68) zählt nicht
+        out.append("Titel: %s → %s" % (_kurz(alt.get("summary")), _kurz(neu.get("summary"))))
+    a_z, n_z = _inhaltszeilen(alt.get("description")), _inhaltszeilen(neu.get("description"))
+    weg = [x for x in a_z if x not in n_z]
+    neu_z = [x for x in n_z if x not in a_z]
+    zeilen, offen, ohne_partner = [], list(neu_z), []
+    for a in weg:                                            # gleiche Bezeichnung vorn („Abflug: …“) = dieselbe Angabe
+        ma = _ZEILE_LABEL.match(a)
+        partner = None
+        if ma:
+            for b in offen:
+                mb = _ZEILE_LABEL.match(b)
+                if mb and mb.group(1) == ma.group(1):
+                    partner = b
+                    break
+        if partner is None:
+            ohne_partner.append(a)
+            continue
+        offen.remove(partner)
+        va, vb = _kern(ma.group(2), _ZEILE_LABEL.match(partner).group(2))
+        zeilen.append("%s: %s → %s" % (ma.group(1), _kurz(va), _kurz(vb)))
+    rest_weg = []
+    for a in ohne_partner:
+        ma = _ZEILE_LABEL.match(a)
+        if ma:
+            zeilen.append("%s: entfallen (%s)" % (ma.group(1), _kurz(ma.group(2))))
         else:
-            out.append("Text neu: „%s“" % _kurz(b))
+            rest_weg.append(a)
+    rest_neu = []
+    for b in offen:
+        mb = _ZEILE_LABEL.match(b)
+        if mb:
+            zeilen.append("%s: neu (%s)" % (mb.group(1), _kurz(mb.group(2))))
+        else:
+            rest_neu.append(b)
+    for i in range(max(len(rest_weg), len(rest_neu))):
+        a = rest_weg[i] if i < len(rest_weg) else None
+        b = rest_neu[i] if i < len(rest_neu) else None
+        if a is not None and b is not None:
+            zeilen.append("Text: „%s“ → „%s“" % (_kurz(a), _kurz(b)))
+        elif a is not None:
+            zeilen.append("Text: entfallen „%s“" % _kurz(a))
+        else:
+            zeilen.append("Text: neu „%s“" % _kurz(b))
+    out += zeilen
+    if not zeilen:                                           # Notfall: Änderung steckt nicht im Text
+        if alt.get("location") != neu.get("location"):
+            out.append("Ort: %s → %s" % (_kurz(alt.get("location")), _kurz(neu.get("location"))))
+        if (alt.get("start"), alt.get("ende"), bool(alt.get("ganztag"))) != (neu.get("start"), neu.get("ende"), bool(neu.get("ganztag"))):
+            out.append("Zeit: %s → %s%s" % (_zeitraum_text(alt), _zeitraum_text(neu),
+                                           "" if (neu.get("ganztag") or neu.get("serie")) else " (Berliner Zeit)"))
+        elif any(alt.get(k) != neu.get(k) for k in ("serie", "anzahl", "tage", "ausnahmen", "abweichungen")):
+            out.append("Serie: einzelne Tage geändert")
     return out
+
+
+def _betreff_zusatz(aenderungen: list) -> str:
+    """„ (Abflug, Sitzplatz)“ – nennt im Betreff, was sich geändert hat."""
+    labels = []
+    for x in aenderungen:
+        m = re.match(r"^([^:]{1,25}):", x)
+        label = m.group(1).strip() if m else "Änderung"
+        if label not in labels:
+            labels.append(label)
+    return (" (%s%s)" % (", ".join(labels[:3]), ", …" if len(labels) > 3 else "")) if labels else ""
 
 
 def _ist_vorbei(ev: dict, jetzt: datetime) -> bool:
@@ -939,12 +1017,17 @@ def _ist_vorbei(ev: dict, jetzt: datetime) -> bool:
 
 
 def _sende_einladung(person: dict, reise: dict, z: dict, inhalt: dict, sequence: int, methode: str,
-                     aktualisierung: bool, aenderungen: list | None = None) -> dict:
+                     aktualisierung: bool, aenderungen: list | None = None, jetzt: datetime | None = None) -> dict:
     org_mail, org_name = _absender()
     ziel = person["email"]
     serie = bool(inhalt.get("serie"))
+    ics_inhalt = inhalt                                      # v3.73: Änderung steht oben im Kalendereintrag selbst
+    if methode != "CANCEL" and aktualisierung and aenderungen:
+        stempel = _utc_zu_berlin(jetzt or _jetzt_utc()).strftime("%d.%m. %H:%M")
+        notiz = "ÄNDERUNG vom %s Uhr:\n%s\n----------" % (stempel, "\n".join("• " + x for x in aenderungen[:12]))
+        ics_inhalt = {**inhalt, "description": notiz + "\n\n" + str(inhalt["description"] or "")}
     if serie:
-        ics = ics_serie_erzeugen(uid=z["uid"], sequence=sequence, methode=methode, inhalt=inhalt,
+        ics = ics_serie_erzeugen(uid=z["uid"], sequence=sequence, methode=methode, inhalt=ics_inhalt,
                                  organisator_mail=org_mail, organisator_name=org_name,
                                  teilnehmer_mail=ziel, teilnehmer_name=person["klarname"])
     else:
@@ -954,7 +1037,7 @@ def _sende_einladung(person: dict, reise: dict, z: dict, inhalt: dict, sequence:
             start, ende = _iso_lesen(inhalt["start"]), _iso_lesen(inhalt["ende"])
         ics = ics_erzeugen(uid=z["uid"], sequence=sequence, methode=methode, summary=inhalt["summary"],
                            start=start, ende=ende, ganztag=inhalt["ganztag"], location=inhalt["location"],
-                           description=inhalt["description"], erinnerung_min=inhalt["erinnerung"],
+                           description=ics_inhalt["description"], erinnerung_min=inhalt["erinnerung"],
                            organisator_mail=org_mail, organisator_name=org_name,
                            teilnehmer_mail=ziel, teilnehmer_name=person["klarname"])
     vorname = (person["klarname"].split() or [""])[0]
@@ -962,11 +1045,13 @@ def _sende_einladung(person: dict, reise: dict, z: dict, inhalt: dict, sequence:
     wort = "Terminserie" if (serie and inhalt.get("tage", 1) > 1) else "Termin"
     if methode == "CANCEL":
         betreff = "Abgesagt: " + betreff
-        kopf = "diese %s zur Reise %s entfällt (Buchung geändert oder storniert):" % (wort, reise["code"])
+        kopf = "%s zur Reise %s entfällt (Buchung geändert oder storniert):" % (
+            "diese Terminserie" if wort == "Terminserie" else "dieser Termin", reise["code"])
         fuss = "Sie wird in Outlook automatisch entfernt." if wort == "Terminserie" else "Er wird in Outlook automatisch entfernt."
     elif aktualisierung:
-        betreff = "Aktualisiert: " + betreff
-        kopf = "deine %s zur Reise %s wurde aktualisiert:" % (wort, reise["code"])
+        betreff = "Aktualisiert%s: %s" % (_betreff_zusatz(aenderungen or []), betreff)
+        kopf = "%s zur Reise %s wurde aktualisiert:" % (
+            "deine Terminserie" if wort == "Terminserie" else "dein Termin", reise["code"])
         if aenderungen:
             kopf += "\n\nWas sich geändert hat:\n" + "\n".join("• " + x for x in aenderungen[:12])
         fuss = "Bitte in Outlook die Aktualisierung annehmen."
@@ -1024,6 +1109,19 @@ def _reise_abgleichen(db, cur, code: str, sofort: bool, jetzt: datetime, erg: di
             continue
         if (z is None or z["status"] == "wartend") and _ist_vorbei(ev, jetzt):
             continue                                         # Vergangenes nicht (neu) einladen
+        if z and z["status"] == "aktiv" and z.get("daten"):
+            # v3.73: Unterscheidet sich der Inhalt nur in Textbausteinen, Erinnerungszeit oder Leerzeichen (z. B. nach
+            # einem App-Update), ist das für die Kollegen keine Änderung: Stand still nachziehen, keine Mail.
+            try:
+                alt_inhalt = json.loads(z["daten"])
+            except Exception:
+                alt_inhalt = None
+            if alt_inhalt and not aenderungen_ermitteln(alt_inhalt, inhalt):
+                z.update({"inhalt_hash": h, "daten": json.dumps(inhalt, ensure_ascii=False), "offen_hash": None,
+                          "offen_seit": None, "titel": inhalt["summary"], "start_text": inhalt["start_text"]})
+                _speichern(db, cur, code, z)
+                erg["still"] = erg.get("still", 0) + 1
+                continue
         if z is None:
             z = {"kuerzel": kz, "schluessel": key, "uid": _uid(code, kz, key), "seq_nr": -1,
                  "status": "wartend", "inhalt_hash": None, "daten": None, "offen_hash": None,
@@ -1040,7 +1138,7 @@ def _reise_abgleichen(db, cur, code: str, sofort: bool, jetzt: datetime, erg: di
                 aenderungen = aenderungen_ermitteln(json.loads(z["daten"]), inhalt)
             except Exception:
                 aenderungen = []
-        res = _sende_einladung(person, reise, z, inhalt, seq, "REQUEST", aktualisierung, aenderungen)
+        res = _sende_einladung(person, reise, z, inhalt, seq, "REQUEST", aktualisierung, aenderungen, jetzt)
         if res.get("ok"):
             if aktualisierung:
                 erg.setdefault("aenderungen", []).append("%s/%s %s: %s" % (code, kz, inhalt["summary"], "; ".join(aenderungen) or "keine lesbare Änderung"))
@@ -1090,7 +1188,7 @@ def kalender_abgleich(reise_code: str | None = None, sofort: bool = False, jetzt
     """Gleicht SOLL (Segmente/Termine) und IST (bereits gesendet) ab und verschickt nur Änderungen.
     reise_code=None: alle Reisen, die noch nicht beendet sind (für den Cron-Aufruf)."""
     jetzt = jetzt or _jetzt_utc()
-    erg = {"reisen": 0, "gesendet": 0, "aktualisiert": 0, "abgesagt": 0, "wartend": 0,
+    erg = {"reisen": 0, "gesendet": 0, "aktualisiert": 0, "abgesagt": 0, "wartend": 0, "still": 0,
            "fehler": [], "probleme": [], "abbruch": False}
     db = get_db()
     cur = db.cursor()

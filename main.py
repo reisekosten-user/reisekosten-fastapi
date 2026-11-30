@@ -130,6 +130,17 @@ mod_doku.SESSION_QUELLE = SESSION_SECRET_HERKUNFT      # für die Prüfung der E
 # "zeit" = Datum und Uhrzeit der Auslieferung (Ortszeit), "aenderungen" = 2-3 kurze Zeilen
 # zur Vorgängerversion. APP_VERSION wird automatisch aus dem obersten Eintrag gelesen.
 VERSIONEN = [
+    {"version": "3.74", "zeit": "2026-11-30 15:37", "aenderungen": [
+        "Outlook-Aktualisierung: Die Reisenummer vor dem Titel („26-030 · …“) löst allein keine Mail mehr aus; alte Einträge ohne Nummer werden still nachgezogen.",
+        "Mailtext korrigiert: „dein Termin“ statt „deine Termin“ (auch „dieser Termin entfällt“).",
+    ]},
+    {"version": "3.73", "zeit": "2026-11-30 08:37", "aenderungen": [
+        "Outlook-Aktualisierungen gehen nur noch bei echter Änderung raus (Zeit, Ort, Titel, Sitz, Terminal/Gleis, Adresse …). Reine Textbaustein-Änderungen nach einem App-Update werden still nachgezogen.",
+        "Was sich geändert hat, steht lesbar im Betreff (z. B. „Aktualisiert (Abflug, Sitzplatz): …“), in der Mail und oben im Kalendereintrag („ÄNDERUNG vom … Uhr“).",
+    ]},
+    {"version": "3.72", "zeit": "2026-11-23 18:12", "aenderungen": [
+        "Bahn-Alarme prüfen jetzt auch die ABFAHRT am Startbahnhof (Verspätung, Ausfall, Gleiswechsel), nicht nur die Ankunft am Ziel. Die Alarm-Mail nennt Abfahrt und Ankunft getrennt mit geplanter und erwarteter Zeit und Gleis.",
+    ]},
     {"version": "3.71", "zeit": "2026-11-23 17:59", "aenderungen": [
         "Bahn-Verspätungsalarme laufen jetzt über die neue DB-Schnittstelle OpenBoards (Ankunftstafel des Zielbahnhofs: Verspätung, Ausfall, Gleiswechsel). Die alte Timetables-Schnittstelle bleibt bis zu ihrer Abschaltung als Reserve. Keine neuen Einstellungen nötig.",
     ]},
@@ -11546,6 +11557,8 @@ def _kalender_seite(rcode: str, ergebnis: dict | None = None) -> str:
     if ergebnis is not None:
         teile = ["Neu gesendet: %d" % ergebnis["gesendet"], "Aktualisiert: %d" % ergebnis["aktualisiert"],
                  "Abgesagt: %d" % ergebnis["abgesagt"]]
+        if ergebnis.get("still"):
+            teile.append("Ohne Mail nachgeführt (keine inhaltliche Änderung): %d" % ergebnis["still"])
         klasse = "alert-ok" if not ergebnis["fehler"] else "alert-err"
         fehl = "".join("<div>⚠ %s</div>" % e(f) for f in ergebnis["fehler"])
         banner = '<div class="alert %s" style="margin-bottom:16px">%s%s</div>' % (klasse, " · ".join(teile), fehl)

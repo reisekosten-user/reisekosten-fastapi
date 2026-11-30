@@ -336,12 +336,20 @@ def _bahnstatus_timetables(transport_nummer: str, von_ort: str, nach_ort: str,
 
 
 # ── OpenBoards (Nachfolger der Timetables-API) ─────────────────────────────────
-# Antwortformat laut echter Antwort der API (Test vom 23.11.2026): Liste "arrivals"; je Eintrag "time" (erwartet),
-# "timeSchedule" (geplant), "platform"/"platformSchedule" (Gleis), "cancelled", "journeyInfo", "transport"
-# (category, journeyNumber, journeyDescription, line.name). Fenster: 30 Minuten ab timeWindow.timeStart.
+# Antwortformat laut echten Antworten der API (Tests vom 23.11.2026): Liste "arrivals" bzw. "departures"; je Eintrag "time"
+# (erwartet), "timeSchedule" (geplant), "platform"/"platformSchedule" (Gleis), "cancelled" (Halt entfällt), "journeyInfo",
+# "transport" (category, journeyNumber, journeyDescription, line.name). Fenster: 30 Minuten ab timeWindow.timeStart; ein Zug
+# gehört dazu, wenn seine geplante ODER erwartete Zeit im Fenster liegt.
 OPENBOARDS_MAX_EINTRAEGE = 25        # je Produktklasse (Standard der API); große Knoten haben viele ICE in 30 Minuten
-OPENBOARDS_VORLAUF_MIN = 10          # Fenster beginnt so viele Minuten VOR der geplanten Ankunft
+OPENBOARDS_VORLAUF_MIN = 10          # Fenster beginnt so viele Minuten VOR der geplanten Abfahrt/Ankunft
 OPENBOARDS_SUCHFENSTER = 12          # ohne bekannte Ankunftszeit: so viele 30-Minuten-Fenster absuchen (= 6 Stunden)
+OPENBOARDS_ABFAHRT_NACHLAUF_MIN = 60  # so lange nach der geplanten Abfahrt wird die Abfahrtstafel noch abgefragt
+
+
+class _OpenBoardsFehler(Exception):
+    def __init__(self, text, fatal=False):
+        super().__init__(text)
+        self.fatal = fatal
 
 
 def _zug_norm(text) -> str:
@@ -353,6 +361,11 @@ def _iso_zeit(text):
         return datetime.fromisoformat(str(text))
     except Exception:
         return None
+
+
+def _hhmm(text):
+    z = _iso_zeit(text)
+    return z.strftime("%H:%M") if z else None
 
 
 def _openboards_zugnamen(eintrag: dict) -> set:
@@ -372,86 +385,143 @@ def _openboards_zugnamen(eintrag: dict) -> set:
     return namen
 
 
-def _openboards_ergebnis(eintrag: dict, eva: str) -> dict:
+def _openboards_halt(eintrag: dict) -> dict:
+    """Werte eines Halts (Abfahrt oder Ankunft) aus einem Tafel-Eintrag. Ausfall = Halt entfällt (Feld „cancelled“ des Halts)."""
     geplant = _iso_zeit(eintrag.get("timeSchedule"))
     erwartet = _iso_zeit(eintrag.get("time"))
-    verspaetung = 0
-    if geplant and erwartet:
-        verspaetung = int(round((erwartet - geplant).total_seconds() / 60))
-    info = eintrag.get("journeyInfo") or {}
-    ausgefallen = bool(eintrag.get("cancelled")) or bool(info.get("journeyCancelled"))
-    if ausgefallen:
-        status, verspaetung = "cancelled", 0
-    else:
-        status = "delayed" if verspaetung > 0 else "on-time"
-    gleis = (eintrag.get("platform") or {}).get("name") or (eintrag.get("platformSchedule") or {}).get("name")
+    verspaetung = int(round((erwartet - geplant).total_seconds() / 60)) if (geplant and erwartet) else 0
+    ausgefallen = bool(eintrag.get("cancelled"))
+    gleis = (eintrag.get("platform") or {}).get("name")
+    gleis_plan = (eintrag.get("platformSchedule") or {}).get("name") or gleis
+    return {"geplant": _hhmm(eintrag.get("timeSchedule")), "erwartet": _hhmm(eintrag.get("time")),
+            "verspaetung_minuten": 0 if ausgefallen else verspaetung, "ausgefallen": ausgefallen,
+            "gleis": gleis or gleis_plan, "gleis_geplant": gleis_plan, "journeyId": eintrag.get("journeyId")}
+
+
+def _openboards_ergebnis(abfahrt: dict | None, ankunft: dict | None, eva_ab, eva_an) -> dict:
+    """Fasst Abfahrt und Ankunft zusammen: Status und Verspätung = der ungünstigere Wert (für die Alarm-Schwelle),
+    Gleis = Abfahrtsgleis, solange der Zug noch nicht abgefahren ist, sonst Ankunftsgleis."""
+    halte = [h for h in (abfahrt, ankunft) if h]
+    ausgefallen = any(h["ausgefallen"] for h in halte)
+    verspaetung = 0 if ausgefallen else max(h["verspaetung_minuten"] for h in halte)
+    status = "cancelled" if ausgefallen else ("delayed" if verspaetung > 0 else "on-time")
     return {
         "status": status,
         "verspaetung_minuten": verspaetung,
         "gate": None,
-        "terminal": gleis,
+        "terminal": halte[0]["gleis"],
+        "abfahrt": abfahrt,
+        "ankunft": ankunft,
         "quelle": "OpenBoards",
-        "rohdaten": json.dumps({"quelle": "OpenBoards", "eva_ziel": eva, "journeyId": eintrag.get("journeyId"),
-                                 "geplante_zeit": eintrag.get("timeSchedule"), "erwartete_zeit": eintrag.get("time")},
-                                ensure_ascii=False)[:4000],
+        "rohdaten": json.dumps({"quelle": "OpenBoards", "eva_abfahrt": eva_ab, "eva_ankunft": eva_an,
+                                 "abfahrt": abfahrt, "ankunft": ankunft}, ensure_ascii=False)[:4000],
     }
+
+
+def _fensterstarts(zeiten: list, jetzt: datetime) -> list:
+    """Fensterbeginne (Ortszeit, ohne Zeitzone), nie vor „jetzt“: die Tafel zeigt ohnehin nur, was noch bevorsteht."""
+    out = []
+    for z in zeiten:
+        start = max(z, jetzt)
+        if start not in out:
+            out.append(start)
+    return out
+
+
+def _openboards_tafel(art: str, eva: str, nummer_norm: str, starts: list, soll: datetime | None):
+    """Sucht den Zug in einer Tafel („arrivals“ oder „departures“), Fenster für Fenster. -> Tafel-Eintrag oder None."""
+    headers = dict(_db_headers(), **{"Content-Type": "application/json"})
+    for start in starts:
+        anfrage = {"stopPlaceOrStation": {"evaNumbers": [eva]},
+                   "timeWindow": {"timeStart": start.replace(tzinfo=BERLIN_TZ).isoformat()},
+                   "maxViaStops": 3, "maxEntriesPerTransportType": OPENBOARDS_MAX_EINTRAEGE, "languages": ["deu"]}
+        resp = httpx.post(f"{DB_OPENBOARDS_BASE}/{art}", json=anfrage, headers=headers, timeout=20)
+        if resp.status_code in (401, 403):
+            raise _OpenBoardsFehler(f"OpenBoards: Zugang abgelehnt (HTTP {resp.status_code}) – Abo der Marketplace-Anwendung prüfen", fatal=True)
+        if resp.status_code != 200:
+            raise _OpenBoardsFehler(f"OpenBoards {art}: HTTP {resp.status_code} {(resp.text or '')[:120]}")
+        daten = resp.json()
+        if not isinstance(daten, dict):
+            raise _OpenBoardsFehler(f"OpenBoards {art}: unerwartete Antwort (kein Objekt)")
+        treffer = []
+        for e in daten.get(art) or []:               # fehlt die Liste, ist das Fenster leer
+            if not isinstance(e, dict):
+                continue
+            namen = _openboards_zugnamen(e)
+            if nummer_norm in namen or (nummer_norm.isdigit() and "#" + nummer_norm in namen):
+                treffer.append(e)
+        if treffer:
+            if soll is not None and len(treffer) > 1:    # z. B. mehrere Züge „S4“: den zur geplanten Zeit passenden wählen
+                def abstand(e):
+                    g = _iso_zeit(e.get("timeSchedule"))
+                    return abs((g.replace(tzinfo=None) - soll).total_seconds()) if g else 10 ** 9
+                treffer.sort(key=abstand)
+            return treffer[0]
+    return None
 
 
 def _bahnstatus_openboards(transport_nummer: str, von_ort: str, nach_ort: str,
                            abreise_datum: date, abreise_zeit: str, ankunft_zeit: datetime | None) -> dict:
     """
-    Zugstatus über die OpenBoards-API: Ankunftstafel des ZIELBAHNHOFS (für Reisende zählt die Ankunft), Zug über seine
-    Nummer finden, Verspätung = erwartete minus geplante Ankunft. Das Fenster der API ist 30 Minuten lang und enthält
-    jeden Zug, dessen GEPLANTE Ankunft darin liegt – deshalb beginnt es kurz vor der geplanten Ankunft laut Ticket.
-    Ist die Ankunftszeit nicht bekannt, werden die 6 Stunden nach der Abreise abschnittsweise abgesucht.
+    Zugstatus über die OpenBoards-API.
+    - ABFAHRT: Abfahrtstafel des Startbahnhofs (Verspätung, Gleis, Ausfall) – solange der Zug noch nicht lange weg ist.
+    - ANKUNFT: Ankunftstafel des Zielbahnhofs (für Reisende zählt auch die Ankunft).
+    Das 30-Minuten-Fenster der API enthält jeden Zug, dessen GEPLANTE oder erwartete Zeit darin liegt; es beginnt deshalb
+    kurz vor der geplanten Zeit laut Ticket (nie vor „jetzt“). Ist die Ankunftszeit unbekannt und die Abfahrt gefunden,
+    entfällt die Ankunft; sonst werden die 6 Stunden nach der Abreise abgesucht.
     Rückgabe wie bahnstatus_abrufen; bei Problemen {"fehler": …} (der Aufrufer fällt dann auf Timetables zurück).
     """
     try:
         nummer_norm = _zug_norm(transport_nummer)
         if not nummer_norm:
             return {"fehler": "keine Zugnummer"}
-        ziel = (nach_ort or "").strip() or (von_ort or "").strip()
-        eva = eva_fuer_bahnhof(ziel)
-        if not eva:
-            return {"fehler": f"Bahnhof '{ziel}' nicht gefunden (EVA-Nummer)"}
+        jetzt = jetzt_lokal().replace(second=0, microsecond=0)
+        ab = datetime.combine(abreise_datum, datetime.strptime((abreise_zeit or "00:00")[:5], "%H:%M").time())
+        abfahrt = ankunft = None
+        eva_ab = eva_an = None
+        hinweise = []
 
-        if ankunft_zeit is not None:
-            fenster = [ankunft_zeit - timedelta(minutes=OPENBOARDS_VORLAUF_MIN),
-                       ankunft_zeit + timedelta(minutes=30 - OPENBOARDS_VORLAUF_MIN)]   # 2. Fenster nur, falls nötig
-            soll = ankunft_zeit
-        else:
-            ab = datetime.combine(abreise_datum, datetime.strptime((abreise_zeit or "00:00")[:5], "%H:%M").time())
-            fenster = [ab + timedelta(minutes=30 * k - 5) for k in range(1, OPENBOARDS_SUCHFENSTER + 1)]
-            soll = None
+        def tafel(art, ort, zeiten, soll):
+            try:
+                eva = eva_fuer_bahnhof(ort)
+                if not eva:
+                    hinweise.append(f"Bahnhof '{ort}' nicht gefunden (EVA-Nummer)")
+                    return None, None
+                return eva, _openboards_tafel(art, eva, nummer_norm, _fensterstarts(zeiten, jetzt), soll)
+            except _OpenBoardsFehler as e:
+                if e.fatal:
+                    raise
+                hinweise.append(str(e))
+                return None, None
+            except Exception as e:
+                hinweise.append(f"OpenBoards {art}: {e}")
+                return None, None
 
-        headers = dict(_db_headers(), **{"Content-Type": "application/json"})
-        for start in fenster:
-            anfrage = {"stopPlaceOrStation": {"evaNumbers": [eva]},
-                       "timeWindow": {"timeStart": start.replace(tzinfo=BERLIN_TZ).isoformat()},
-                       "maxViaStops": 3, "maxEntriesPerTransportType": OPENBOARDS_MAX_EINTRAEGE, "languages": ["deu"]}
-            resp = httpx.post(f"{DB_OPENBOARDS_BASE}/arrivals", json=anfrage, headers=headers, timeout=20)
-            if resp.status_code in (401, 403):
-                return {"fehler": f"OpenBoards: Zugang abgelehnt (HTTP {resp.status_code}) – Abo der Marketplace-Anwendung prüfen"}
-            if resp.status_code != 200:
-                return {"fehler": f"OpenBoards: HTTP {resp.status_code} {(resp.text or '')[:120]}"}
-            daten = resp.json()
-            if not isinstance(daten, dict):
-                return {"fehler": "OpenBoards: unerwartete Antwort (kein Objekt)"}
-            treffer = []
-            for e in daten.get("arrivals") or []:       # fehlt die Liste, ist das Fenster leer
-                if not isinstance(e, dict):
-                    continue
-                namen = _openboards_zugnamen(e)
-                if nummer_norm in namen or (nummer_norm.isdigit() and "#" + nummer_norm in namen):
-                    treffer.append(e)
-            if treffer:
-                if soll is not None and len(treffer) > 1:      # z. B. mehrere Züge „S4“: den zur geplanten Ankunft passenden wählen
-                    def abstand(e):
-                        g = _iso_zeit(e.get("timeSchedule"))
-                        return abs((g.replace(tzinfo=None) - soll).total_seconds()) if g else 10 ** 9
-                    treffer.sort(key=abstand)
-                return _openboards_ergebnis(treffer[0], eva)
-        return {"fehler": f"Zug '{transport_nummer}' in der OpenBoards-Ankunftstafel von EVA {eva} nicht gefunden"}
+        von = (von_ort or "").strip()
+        if von and jetzt <= ab + timedelta(minutes=OPENBOARDS_ABFAHRT_NACHLAUF_MIN):
+            eva_ab, eintrag = tafel("departures", von, [ab - timedelta(minutes=OPENBOARDS_VORLAUF_MIN),
+                                                         ab + timedelta(minutes=30 - OPENBOARDS_VORLAUF_MIN)], ab)
+            abfahrt = _openboards_halt(eintrag) if eintrag else None
+
+        ziel = (nach_ort or "").strip() or von
+        if ziel and (ankunft_zeit is not None or abfahrt is None):
+            if ankunft_zeit is not None:
+                zeiten = [ankunft_zeit - timedelta(minutes=OPENBOARDS_VORLAUF_MIN),
+                          ankunft_zeit + timedelta(minutes=30 - OPENBOARDS_VORLAUF_MIN)]   # 2. Fenster nur, falls nötig
+            else:
+                zeiten = [ab + timedelta(minutes=30 * k - 5) for k in range(1, OPENBOARDS_SUCHFENSTER + 1)]
+            eva_an, eintrag = tafel("arrivals", ziel, zeiten, ankunft_zeit)
+            ankunft = _openboards_halt(eintrag) if eintrag else None
+
+        if abfahrt is None and ankunft is None:
+            return {"fehler": "; ".join(hinweise) or
+                    f"Zug '{transport_nummer}' weder in der OpenBoards-Abfahrts- noch in der Ankunftstafel gefunden"}
+        erg = _openboards_ergebnis(abfahrt, ankunft, eva_ab, eva_an)
+        if hinweise:
+            erg["hinweis"] = "; ".join(hinweise)
+        return erg
+    except _OpenBoardsFehler as e:
+        return {"fehler": str(e)}
     except Exception as e:
         return {"fehler": f"OpenBoards: {e}"}
 
@@ -730,6 +800,26 @@ def alert_markieren(beleg_id: int, segment_index: int):
     db.commit(); cur.close(); db.close()
 
 
+def _bahn_mailzeilen(ergebnis: dict, seg: dict) -> str:
+    """Zeilen für die Alarm-Mail bei Zügen: Abfahrt und Ankunft getrennt (Zeit, Verspätung, Gleis, Gleiswechsel)."""
+    zeilen = []
+    for titel, ort, h in (("Abfahrt", seg.get("von_ort"), ergebnis.get("abfahrt")),
+                          ("Ankunft", seg.get("nach_ort"), ergebnis.get("ankunft"))):
+        if not h:
+            continue
+        if h.get("ausgefallen"):
+            zeilen.append(f"{titel} {ort}: AUSGEFALLEN (geplant {h.get('geplant') or '?'})")
+            continue
+        t = (f"{titel} {ort}: geplant {h.get('geplant') or '?'}, erwartet {h.get('erwartet') or '?'} "
+             f"({int(h.get('verspaetung_minuten') or 0):+d} Min)")
+        if h.get("gleis"):
+            t += f", Gleis {h['gleis']}"
+            if h.get("gleis_geplant") and h["gleis_geplant"] != h["gleis"]:
+                t += f" (Gleiswechsel, geplant: {h['gleis_geplant']})"
+        zeilen.append(t)
+    return "\n".join(zeilen) + "\n" if zeilen else ""
+
+
 def relevante_aenderung(alt: dict | None, neu: dict) -> bool:
     """
     Alarmiert sofort bei:
@@ -950,14 +1040,16 @@ def cron_flug_alerts(debug: bool = False) -> dict:
             empfaenger = reisende_und_organisatoren_mailadressen(seg["reise_code"])
             betreff = (f"⚠ {seg['transport_typ']} {seg['transport_nummer']} "
                        f"({seg['von_ort']}→{seg['nach_ort']}): {ergebnis.get('status')}")
+            bahn_text = _bahn_mailzeilen(ergebnis, seg) if seg["transport_typ"] == "Bahn" else ""
             text = (f"Statusänderung bei {seg['transport_typ']} {seg['transport_nummer']}\n"
                     f"Reise: {seg['reise_code']}\n"
                     f"Strecke: {seg['von_ort']} → {seg['nach_ort']}\n"
                     f"Geplante Abreise: {seg['abreise_datum'].strftime('%d.%m.%Y')} {seg['abreise_zeit']}\n"
                     f"Status: {ergebnis.get('status')}\n"
-                    f"Verspätung: {ergebnis.get('verspaetung_minuten') or 0} Minuten\n"
-                    + (f"Gate: {ergebnis.get('gate')}\n" if ergebnis.get('gate') else "")
-                    + (f"Terminal/Gleis: {ergebnis.get('terminal')}\n" if ergebnis.get('terminal') else ""))
+                    + (bahn_text if bahn_text else
+                       f"Verspätung: {ergebnis.get('verspaetung_minuten') or 0} Minuten\n"
+                       + (f"Gate: {ergebnis.get('gate')}\n" if ergebnis.get('gate') else "")
+                       + (f"Terminal/Gleis: {ergebnis.get('terminal')}\n" if ergebnis.get('terminal') else "")))
             for empf in empfaenger:
                 sende_mail(empf, betreff, text)
             alert_markieren(seg["beleg_id"], seg["segment_index"])

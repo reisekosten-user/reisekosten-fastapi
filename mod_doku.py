@@ -22,7 +22,7 @@ import re
 from html import escape as _esc
 
 # Für diese App-Version wurde das Handbuch zuletzt inhaltlich geprüft.
-DOKU_GEPRUEFT_FUER = "3.71"
+DOKU_GEPRUEFT_FUER = "3.74"
 
 TEILE = {
     "A": "Teil A – Anleitung für Reisende",
@@ -776,7 +776,7 @@ KAPITEL = [
             ["Vor der erwarteten Ankunft", "30 Min vorher"],
             ["Nach der Ankunft", "keine Prüfung mehr"],
         ], [45, 55]),
-        ("p", "Ab **15 Minuten Verspätung** (oder bei Stornierung/Umleitung) geht sofort eine Mail an alle Reisenden der Reise **und** alle Organisatoren. "
+        ("p", "Ab **15 Minuten Verspätung** (oder bei Stornierung/Umleitung) geht sofort eine Mail an alle Reisenden der Reise **und** alle Organisatoren. Bei Zügen nennt sie **Abfahrt und Ankunft getrennt** (geplante und erwartete Zeit, Verspätung, Gleis, ggf. Gleiswechsel). "
               "Offene Alarme zeigt das Dashboard."),
         ("p", "**Abfragen sparen (Kontingent der Flug-Schnittstelle):** Ein pünktlicher Flug kostet etwa **7 Abfragen**, ein stark verspäteter bis zu etwa 12. "
               "Derselbe Flug mehrerer Reisender wird nur **einmal** abgefragt und löst nur **einen** Alarm aus. Nach einem Fehler der Schnittstelle (z. B. „Kein Flug gefunden“) wartet die App **20 Minuten**, bevor sie dieselbe Abfrage wiederholt. "
@@ -784,9 +784,10 @@ KAPITEL = [
         ("p", "Seite **Einstellungen › Flug-/Bahn-Alerts:** zeigt den Prüfplan und hat den Knopf **„🧪 Jetzt testweise abrufen“**. "
               "Er führt einen Prüflauf sofort aus und zeigt eine Diagnose (welche Belege im Zeitfenster liegen, was mit jedem Segment passiert ist)."),
         ("p", "**Bahn-Schnittstelle:** Die Deutsche Bahn löst die bisherige Timetables-API durch **OpenBoards** ab (Parallelbetrieb ab November 2026, Abschaltung der alten voraussichtlich Mitte 2027). "
-              "Seit Version 3.71 fragt die App Züge über **OpenBoards** ab: Sie liest die **Ankunftstafel des Zielbahnhofs** (für Reisende zählt die Ankunft) und findet den Zug über seine Nummer. "
-              "**Verspätung** = erwartete minus geplante Ankunft; ein **Ausfall** und ein **Gleiswechsel** am Zielbahnhof werden ebenfalls erkannt. "
-              "Das Zeitfenster der Schnittstelle beginnt 10 Minuten vor der **geplanten Ankunft laut Ticket**. Fehlt die Ankunftszeit im Beleg, werden die 6 Stunden nach der Abreise abschnittsweise abgesucht (mehr Abfragen). "
+              "Seit Version 3.71 fragt die App Züge über **OpenBoards** ab, seit 3.72 **Abfahrt und Ankunft**: Sie liest die **Abfahrtstafel des Startbahnhofs** (wann geht es los?) und die **Ankunftstafel des Zielbahnhofs** und findet den Zug über seine Nummer. "
+              "**Verspätung** = erwartete minus geplante Zeit; **Ausfall** und **Gleiswechsel** werden an beiden Bahnhöfen erkannt. "
+              "Für die Alarm-Schwelle (15 Minuten) zählt der ungünstigere der beiden Werte. Die Abfahrtstafel wird nur bis 60 Minuten nach der geplanten Abfahrt gefragt; danach zählt nur noch die Ankunft. "
+              "Das Zeitfenster der Schnittstelle beginnt 10 Minuten vor der **geplanten Zeit laut Ticket**. Fehlt die Ankunftszeit im Beleg und ist die Abfahrt gefunden, entfällt die Ankunftsabfrage; sonst werden die 6 Stunden nach der Abreise abschnittsweise abgesucht (mehr Abfragen). "
               "Findet OpenBoards den Zug nicht oder antwortet nicht, fragt die App die **alte Timetables-API als Reserve**, solange die DB sie noch betreibt. Der Testlauf nennt je Zug, welche Schnittstelle geantwortet hat."),
         ("p", "Das OpenBoards-Abo muss zur selben Marketplace-Anwendung gehören wie das Timetables-Abo, dann bleiben Client-ID und API-Schlüssel gleich. "
               "Auf der Seite **Alert-Einstellungen** ruft **„🚆 OpenBoards testen“** die Schnittstelle einmal ab und zeigt die rohe Antwort (Bahnhof per EVA-Nummer, z. B. 8000105 für Frankfurt Hbf)."),
@@ -879,7 +880,8 @@ KAPITEL = [
             "**Hotels:** Ein ganztägiger Eintrag vom Check-in- bis zum Check-out-Tag (blockiert keine Zeit). Im Feld „Ort“ stehen Hotelname und Adresse, damit sich daraus direkt Google Maps oder die Karten-App öffnen lässt; im Text stehen außerdem Check-in/-out-Zeit (fehlt sie im Beleg: 16:00 bzw. 10:00 als Standardzeit), Nächte, Buchungscode und ein Karten-Link. Mehrere Belege zum selben Aufenthalt (Buchungsbestätigung und Rechnung) ergeben **einen** Eintrag. Ohne Check-in-Datum im Beleg gibt es keinen Eintrag (Hinweis unter „Nicht berücksichtigt“).",
             "Für **bereits vergangene** Termine und beendete Hotelaufenthalte werden keine Einladungen mehr gesendet. Sie bleiben „noch nicht gesendet“. Auch bereits gesendete Einträge werden nicht mehr aktualisiert, sobald sie zu Ende sind (gelandet, ausgecheckt).",
             "**Titel:** Jeder Eintrag beginnt mit dem Reisekürzel, z. B. „26-004 · ✈ VB 1379 Cancún → Mexico City“. So lassen sich alle Einträge einer Reise im Kalender finden.",
-            "**Was hat sich geändert?** Jede Aktualisierungs-Mail nennt unter „Was sich geändert hat“ genau, was anders ist (z. B. Zeit, Ort, Titel). Kommt eine Aktualisierung ohne erkennbare Änderung, bitte die Mail an den Administrator weiterleiten.",
+            "**Aktualisierung nur bei echter Änderung:** Eine Aktualisierung geht nur raus, wenn sich für die Kollegen etwas geändert hat (Zeit, Ort, Titel, Sitzplatz, Terminal/Gleis, Adresse, Ansprechpartner …). Ändert sich nur ein Textbaustein, die Reisenummer vor dem Titel, die Erinnerungszeit oder ein Leerzeichen (z. B. nach einem App-Update), wird der Stand still nachgezogen – ohne Mail. Die Kalenderseite der Reise zeigt dann „Ohne Mail nachgeführt“.",
+            "**Was hat sich geändert?** Der Betreff nennt die Änderung kurz, z. B. „Aktualisiert (Abflug, Sitzplatz): 26-004 · ✈ …“. Die Mail listet unter „Was sich geändert hat“ jede Änderung mit alt → neu (z. B. „Abflug: 18.11.2026, 06:20 → 18.11.2026, 07:05“), und oben im Kalendereintrag steht „ÄNDERUNG vom … Uhr“ mit derselben Liste. Der Hinweis bleibt bis zur nächsten Änderung im Eintrag stehen.",
         ]),
         ("p", "Seite **📅 Outlook** je Reise: Tabelle mit Reisendem, Termin, Status und zuletzt gesendet. **„Jetzt senden / aktualisieren“** überspringt die Wartezeit "
               "und zeigt: neu gesendet, aktualisiert, abgesagt, Fehler. Unter „Nicht berücksichtigt“ stehen Termine, die nicht eingeladen werden konnten (mit Grund)."),
