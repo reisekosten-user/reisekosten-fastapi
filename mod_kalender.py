@@ -322,6 +322,43 @@ def _absender() -> tuple:
 _BAHN_WORT = re.compile(r"\b(bahn|train|zug|sncf|ice|tgv|railjet)\b", re.I)
 
 
+# ── Zug-Erkennung je Segment (v3.75; gilt für Kalender UND Abschluss in main.py) ──────────────────────────────────────
+# Rail&Fly / Lufthansa Express Rail: Die Bahnstrecke steht im Beleg als Flug mit LH-Nummer (Zug mit Flugnummer). Ein
+# Segment gilt als Zug, sobald EINE dieser Bedingungen zutrifft:
+#   1. Belegart ist „Bahn“
+#   2. Gesellschaft nennt Bahn/Rail/Zug/ICE/TGV usw. (nur transport_name, nicht Freitext)
+#   3. Zugnummer beginnt mit ICE/TGV/RJ(X)
+#   4. Von-/Nach-Ort ist ein Bahnhof (Hbf, Bahnhof, Bf, Gare, Centraal, Station)
+#   5. Von-/Nach-IATA ist ein Bahnhofs-Code (QKL Köln Hbf, ZWS Stuttgart Hbf, QWU Würzburg Hbf usw.)
+#   6. Nur EINE Seite hat einen IATA-Code (Flughafen ↔ Bahnhof): Die KI lässt bei Bahnhöfen den Code leer (Regel im
+#      KI-Auftrag), bei Flughäfen füllt sie ihn immer. Ausnahme: Der Ort heißt „Flughafen/Airport …“.
+_ZUG_NAME = re.compile(r"\b(bahn|train|zug|rail|sncf|ice|tgv|railjet|intercity|eurostar|thalys|flixtrain)\b", re.I)
+_ZUG_NUMMER = re.compile(r"^(ICE|TGV|RJX?)\s*\d", re.I)
+_BAHNHOF_ORT = re.compile(r"(hbf|bahnhof|\bbf\b|\bgare\b|centraal|railway|\bstation\b)", re.I)
+_BAHNHOF_IATA = {"QKL", "QDU", "ZVR", "ZMB", "XIT", "ZMU", "ZAQ", "ZWS", "XIR", "QPP", "ZQU", "ZBA", "QWU"}
+_FLUGHAFEN_WORT = re.compile(r"flughafen|airport|aeroport|aéroport|aeropuerto|aeroporto|luchthaven", re.I)
+
+
+def segment_ist_zug(s: dict, transportart: str = "Flug") -> bool:
+    """True, wenn das Segment eine Zugfahrt ist (auch mit LH-Nummer). Regeln siehe oben."""
+    if (transportart or "") == "Bahn":
+        return True
+    if _ZUG_NAME.search(str(s.get("transport_name") or "")):
+        return True
+    if _ZUG_NUMMER.search(str(s.get("transport_nummer") or "").strip()):
+        return True
+    if _BAHNHOF_ORT.search("%s %s" % (s.get("von_ort") or "", s.get("nach_ort") or "")):
+        return True
+    codes = {k: str(s.get(k + "_iata") or "").strip().upper() for k in ("von", "nach")}
+    if any(c in _BAHNHOF_IATA for c in codes.values()):
+        return True
+    if bool(codes["von"]) != bool(codes["nach"]):
+        ohne_code_ort = str(s.get(("nach" if codes["von"] else "von") + "_ort") or "").strip()
+        if ohne_code_ort and not _FLUGHAFEN_WORT.search(ohne_code_ort):
+            return True
+    return False
+
+
 def _zusatz(wert, art) -> str:
     w = str(wert or "").strip()
     if not w:
@@ -340,8 +377,8 @@ def _segment_ereignisse(beleg: dict, ankuenfte: list, probleme: list) -> list:
     out = []
     for idx, s in enumerate(ki.get("segmente") or []):
         art = beleg.get("transportart") or "Flug"
-        if art == "Flug" and _BAHN_WORT.search(str(s.get("transport_name") or "")):
-            art = "Bahn"
+        if art == "Flug" and (_BAHN_WORT.search(str(s.get("transport_name") or "")) or segment_ist_zug(s, art)):
+            art = "Bahn"                                     # Zug mit LH-Nummer in einem Flugbeleg (v3.75: je Segment)
         if art not in ("Flug", "Bahn"):
             continue
         nr = re.sub(r"\s+", "", str(s.get("transport_nummer") or "")).upper()
@@ -1075,6 +1112,28 @@ def _ruhe_vorbei(db, cur, code, z, ziel_hash, jetzt, sofort) -> bool:
     return RUHE_SEKUNDEN <= 0 or (seit is not None and (jetzt - seit).total_seconds() >= RUHE_SEKUNDEN)
 
 
+def _art_wechsel_umhaengen(db, cur, code: str, ist: dict, soll: dict) -> None:
+    """v3.75: Wird aus einem Flug ein Zug (oder umgekehrt), ändert sich der Schlüssel („flug|LH3460|…“ → „bahn|LH3460|…“).
+    Statt Absage + neuer Einladung wird der bestehende Eintrag (gleiche UID) auf den neuen Schlüssel umgehängt und danach
+    ganz normal aktualisiert (bzw. still nachgezogen, wenn er schon vorbei ist)."""
+    P = ph()
+    tausch = {"flug": "bahn", "bahn": "flug"}
+    for (kz, key) in sorted(soll, key=lambda k: (k[0], str(k[1]))):
+        art, _, rest = str(key).partition("|")
+        if art not in tausch or (kz, key) in ist:
+            continue
+        alt_key = "%s|%s" % (tausch[art], rest)
+        z = ist.get((kz, alt_key))
+        if not z or (kz, alt_key) in soll or z["status"] != "aktiv":
+            continue
+        cur.execute("UPDATE kalender_versand SET schluessel=" + P + " WHERE reise_code=" + P + " AND kuerzel=" + P +
+                    " AND schluessel=" + P, (key, code, kz, alt_key))
+        db.commit()
+        del ist[(kz, alt_key)]
+        z["schluessel"] = key
+        ist[(kz, key)] = z
+
+
 def _reise_abgleichen(db, cur, code: str, sofort: bool, jetzt: datetime, erg: dict) -> None:
     if erg.get("abbruch"):                                   # Mailserver war in diesem Lauf nicht erreichbar
         return
@@ -1089,6 +1148,7 @@ def _reise_abgleichen(db, cur, code: str, sofort: bool, jetzt: datetime, erg: di
     if not personen:
         return
     ist = _lade_ist(cur, code)
+    _art_wechsel_umhaengen(db, cur, code, ist, soll)
 
     for (kz, key), ev in sorted(soll.items(), key=lambda kv: (kv[0][0], str(kv[0][1]))):
         person = personen[kz]

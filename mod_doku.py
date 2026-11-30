@@ -22,7 +22,7 @@ import re
 from html import escape as _esc
 
 # Für diese App-Version wurde das Handbuch zuletzt inhaltlich geprüft.
-DOKU_GEPRUEFT_FUER = "3.74"
+DOKU_GEPRUEFT_FUER = "3.75"
 
 TEILE = {
     "A": "Teil A – Anleitung für Reisende",
@@ -880,7 +880,7 @@ KAPITEL = [
             "**Hotels:** Ein ganztägiger Eintrag vom Check-in- bis zum Check-out-Tag (blockiert keine Zeit). Im Feld „Ort“ stehen Hotelname und Adresse, damit sich daraus direkt Google Maps oder die Karten-App öffnen lässt; im Text stehen außerdem Check-in/-out-Zeit (fehlt sie im Beleg: 16:00 bzw. 10:00 als Standardzeit), Nächte, Buchungscode und ein Karten-Link. Mehrere Belege zum selben Aufenthalt (Buchungsbestätigung und Rechnung) ergeben **einen** Eintrag. Ohne Check-in-Datum im Beleg gibt es keinen Eintrag (Hinweis unter „Nicht berücksichtigt“).",
             "Für **bereits vergangene** Termine und beendete Hotelaufenthalte werden keine Einladungen mehr gesendet. Sie bleiben „noch nicht gesendet“. Auch bereits gesendete Einträge werden nicht mehr aktualisiert, sobald sie zu Ende sind (gelandet, ausgecheckt).",
             "**Titel:** Jeder Eintrag beginnt mit dem Reisekürzel, z. B. „26-004 · ✈ VB 1379 Cancún → Mexico City“. So lassen sich alle Einträge einer Reise im Kalender finden.",
-            "**Aktualisierung nur bei echter Änderung:** Eine Aktualisierung geht nur raus, wenn sich für die Kollegen etwas geändert hat (Zeit, Ort, Titel, Sitzplatz, Terminal/Gleis, Adresse, Ansprechpartner …). Ändert sich nur ein Textbaustein, die Reisenummer vor dem Titel, die Erinnerungszeit oder ein Leerzeichen (z. B. nach einem App-Update), wird der Stand still nachgezogen – ohne Mail. Die Kalenderseite der Reise zeigt dann „Ohne Mail nachgeführt“.",
+            "**Aktualisierung nur bei echter Änderung:** Eine Aktualisierung geht nur raus, wenn sich für die Kollegen etwas geändert hat (Zeit, Ort, Titel, Sitzplatz, Terminal/Gleis, Adresse, Ansprechpartner …). Ändert sich nur ein Textbaustein, die Reisenummer vor dem Titel, die Erinnerungszeit oder ein Leerzeichen (z. B. nach einem App-Update), wird der Stand still nachgezogen – ohne Mail. Die Kalenderseite der Reise zeigt dann „Ohne Mail nachgeführt“. Wird aus einem Flug ein Zug (oder umgekehrt), wird der bestehende Eintrag aktualisiert und nicht abgesagt.",
             "**Was hat sich geändert?** Der Betreff nennt die Änderung kurz, z. B. „Aktualisiert (Abflug, Sitzplatz): 26-004 · ✈ …“. Die Mail listet unter „Was sich geändert hat“ jede Änderung mit alt → neu (z. B. „Abflug: 18.11.2026, 06:20 → 18.11.2026, 07:05“), und oben im Kalendereintrag steht „ÄNDERUNG vom … Uhr“ mit derselben Liste. Der Hinweis bleibt bis zur nächsten Änderung im Eintrag stehen.",
         ]),
         ("p", "Seite **📅 Outlook** je Reise: Tabelle mit Reisendem, Termin, Status und zuletzt gesendet. **„Jetzt senden / aktualisieren“** überspringt die Wartezeit "
@@ -907,9 +907,9 @@ KAPITEL = [
               "Hat eine Rechnung schon einen eigenen bestätigten Euro-Betrag, gilt dieser. Fehlt der bestätigte Euro-Betrag an der Buchung, nimmt die App ihn aus dem Zahlungsnachweis in Euro. "
               "Gibt es keins von beidem, bleibt es bei der KI-Schätzung."),
         ("p", "**Was als Flugsegment zählt:** Jede Teilstrecke eines Flugbelegs. **Nicht gezählt** werden Zugfahrten – auch Rail&Fly und Lufthansa Express Rail, die eine LH-Nummer tragen. "
-              "Ein Segment gilt als Zug, wenn die Gesellschaft Bahn/Rail/ICE o. ä. nennt, der Ort ein Bahnhof ist (z. B. „Köln Hbf“) oder der Code ein Bahnhofs-Code ist (z. B. QKL, ZWS, QDU). "
+              "Ein Segment gilt als Zug, wenn die Gesellschaft Bahn/Rail/ICE o. ä. nennt, der Ort ein Bahnhof ist (z. B. „Köln Hbf“), der Code ein Bahnhofs-Code ist (z. B. QKL, ZWS, QDU, QWU) oder nur auf **einer** Seite ein Flughafen-Code steht (Flughafen ↔ Bahnhof, z. B. Frankfurt FRA → Würzburg). Die Erkennung gilt je Segment, auch innerhalb eines Flugbelegs, und ist im Outlook-Kalender dieselbe (🚆, „Abfahrt“, „Gleis“). "
               "Stornierte Flüge (Status aus der Flugüberwachung) zählen ebenfalls nicht. Unter der Liste steht, wie viele Zugfahrten und stornierte Flüge nicht gezählt wurden."),
-        ("p", "Fehlt bei einem Flug ein Flughafen-Code, wird er mitgezählt und mit „⚠ Flughafencode fehlt – bitte prüfen“ markiert. "
+        ("p", "Fehlt bei einem Flug der Flughafen-Code auf **beiden** Seiten oder heißt der Ort „Flughafen …“/„Airport“, wird er mitgezählt und mit „⚠ Flughafencode fehlt – bitte prüfen“ markiert. "
               "Stehen dieselben Flüge in zwei Belegen, entfernt die App sie **nicht** selbst: Ein roter Hinweis führt zu **Überschneidungen klären** (siehe Reiseplan), erst danach stimmt die Summe."),
         ("p", "**PDF** erzeugt die Reisekostenabrechnung. **📤 An Habel** führt zur Übergabe."),
     ]},

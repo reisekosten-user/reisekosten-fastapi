@@ -130,6 +130,10 @@ mod_doku.SESSION_QUELLE = SESSION_SECRET_HERKUNFT      # für die Prüfung der E
 # "zeit" = Datum und Uhrzeit der Auslieferung (Ortszeit), "aenderungen" = 2-3 kurze Zeilen
 # zur Vorgängerversion. APP_VERSION wird automatisch aus dem obersten Eintrag gelesen.
 VERSIONEN = [
+    {"version": "3.75", "zeit": "2026-11-30 21:37", "aenderungen": [
+        "Lufthansa Express Rail (z. B. LH3455/LH3460 Würzburg ↔ Frankfurt in einem Flugbeleg) wird je Segment als Zug erkannt: Kalender („Zug“, „Abfahrt“, „Gleis“) und Abschluss (nicht als Flug gezählt). Neu: Bahnhofs-Code QWU und die Regel „nur eine Seite hat einen Flughafen-Code“.",
+        "Wird aus einem Flug ein Zug (oder umgekehrt), bekommt der Kollege eine Aktualisierung des bestehenden Eintrags statt Absage plus neuer Einladung. Schon beendete Einträge werden still nachgezogen.",
+    ]},
     {"version": "3.74", "zeit": "2026-11-30 15:37", "aenderungen": [
         "Outlook-Aktualisierung: Die Reisenummer vor dem Titel („26-030 · …“) löst allein keine Mail mehr aus; alte Einträge ohne Nummer werden still nachgezogen.",
         "Mailtext korrigiert: „dein Termin“ statt „deine Termin“ (auch „dieser Termin entfällt“).",
@@ -715,34 +719,11 @@ def segmente_aus_ki_json(ki_json_str: str | None) -> list:
 
 
 # ── Geflogene Flugsegmente (Summe im Abschluss) ───────────────────────────────
-# Rail&Fly / Lufthansa Express Rail: Die Bahnstrecke steht im Beleg als "Flug"
-# mit LH-Nummer (Zug mit Flugnummer). Sie ist KEIN Flug. Ein Segment gilt als
-# Zug, sobald EINE dieser Bedingungen zutrifft:
-#   1. Belegart ist "Bahn"
-#   2. Gesellschaft nennt Bahn/Rail/Zug/ICE/TGV usw.  (nur transport_name, nicht Freitext)
-#   3. Zugnummer beginnt mit ICE/TGV/RJ(X)
-#   4. Von-/Nach-Ort ist ein Bahnhof (Hbf, Bahnhof, Bf, Gare, Centraal, Station)
-#   5. Von-/Nach-IATA ist ein Bahnhofs-Code (QKL Köln Hbf, ZWS Stuttgart Hbf usw.)
-_ZUG_NAME = re.compile(r"\b(bahn|train|zug|rail|sncf|ice|tgv|railjet|intercity|eurostar|thalys|flixtrain)\b", re.I)
-_ZUG_NUMMER = re.compile(r"^(ICE|TGV|RJX?)\s*\d", re.I)
-_BAHNHOF_ORT = re.compile(r"(hbf|bahnhof|\bbf\b|\bgare\b|centraal|railway|\bstation\b)", re.I)
-_BAHNHOF_IATA = {"QKL", "QDU", "ZVR", "ZMB", "XIT", "ZMU", "ZAQ", "ZWS", "XIR", "QPP", "ZQU", "ZBA"}
-
-
+# Rail&Fly / Lufthansa Express Rail: Die Bahnstrecke steht im Beleg als "Flug" mit LH-Nummer – sie ist KEIN Flug.
+# Die Erkennung (6 Regeln) steht seit v3.75 in mod_kalender.segment_ist_zug und gilt für Kalender und Abschluss gleich.
 def segment_ist_zug(s: dict, transportart: str = "Flug") -> bool:
     """True, wenn das Segment eine Zugfahrt ist (auch mit LH-Nummer)."""
-    if (transportart or "") == "Bahn":
-        return True
-    if _ZUG_NAME.search(str(s.get("transport_name") or "")):
-        return True
-    if _ZUG_NUMMER.search(str(s.get("transport_nummer") or "").strip()):
-        return True
-    if _BAHNHOF_ORT.search(f'{s.get("von_ort") or ""} {s.get("nach_ort") or ""}'):
-        return True
-    for k in ("von_iata", "nach_iata"):
-        if str(s.get(k) or "").strip().upper() in _BAHNHOF_IATA:
-            return True
-    return False
+    return kal.segment_ist_zug(s, transportart)
 
 
 def _flug_ort_text(s: dict, p: str) -> str:
