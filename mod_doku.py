@@ -22,7 +22,7 @@ import re
 from html import escape as _esc
 
 # Für diese App-Version wurde das Handbuch zuletzt inhaltlich geprüft.
-DOKU_GEPRUEFT_FUER = "3.76"
+DOKU_GEPRUEFT_FUER = "3.77"
 
 TEILE = {
     "A": "Teil A – Anleitung für Reisende",
@@ -951,10 +951,13 @@ KAPITEL = [
         ("p", "Unter **Einstellungen › Zusatzbelege Verpflegung**:"),
         ("ul", [
             "**Gilt für diese Reisen:** Reisecodes mit Komma (z. B. 26-030). Stern * = alle Reisen. Leer = aus. Standard: nur 26-030.",
+            "**Gilt für Belege ab Nr.:** Stichtag. Nur Belege mit dieser Nummer oder höher brauchen einen Zusatzbeleg; ältere nur, wenn er schon vorliegt. 0 = alle Belege.",
             "**Betrieb:** *Testbetrieb* schickt alle Mails an die **Test-Adresse** (Betreff beginnt mit „[TEST für …]“), *Echtbetrieb* an die Reisenden.",
             "**Test-Adresse:** leer = E-Mail von Ralf Dießlin aus der Mitarbeiterliste.",
             "**Firmenname:** erscheint im PDF als „Firma des Bewirtenden“.",
         ]),
+        ("p", "**Scharf schalten:** Der Knopf „Jetzt scharf schalten“ setzt in einem Schritt alle Reisen (*), Echtbetrieb und den Stichtag auf die nächste Belegnummer. "
+              "So gilt die Pflicht nur für Belege, die ab diesem Moment neu angelegt werden. Test-Adresse und Firmenname bleiben erhalten."),
         ("hinweis", "Im Testbetrieb enthält der Link das Portal des Reisenden. Wer ihn öffnet, bestätigt unter dessen Namen (der Name muss zur Bestätigung eingegeben werden)."),
     ]},
     {"id": "b-zuschlag", "teil": "B", "titel": "Arbeitsstunden und Zuschläge", "bloecke": [

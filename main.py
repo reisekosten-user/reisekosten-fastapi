@@ -131,6 +131,9 @@ mod_doku.SESSION_QUELLE = SESSION_SECRET_HERKUNFT      # für die Prüfung der E
 # "zeit" = Datum und Uhrzeit der Auslieferung (Ortszeit), "aenderungen" = 2-3 kurze Zeilen
 # zur Vorgängerversion. APP_VERSION wird automatisch aus dem obersten Eintrag gelesen.
 VERSIONEN = [
+    {"version": "3.77", "zeit": "2026-12-02 12:35", "aenderungen": [
+        "Zusatzbelege Verpflegung: neuer Stichtag „Gilt für Belege ab Nr.“. Ältere Belege brauchen keinen Zusatzbeleg (außer er liegt schon vor), nur neue. Dazu der Knopf „Jetzt scharf schalten“ unter Einstellungen › Zusatzbelege Verpflegung: alle Reisen, Echtbetrieb, Stichtag = nächste Belegnummer.",
+    ]},
     {"version": "3.76", "zeit": "2026-12-02 10:17", "aenderungen": [
         "Neu: Unterschriebener Zusatzbeleg zu jedem Restaurant-/Verpflegungsbeleg. Der Reisende bekommt eine Mail mit Link, wählt „Mit Gästen“, „Nur Kollegen“ oder „Nur ich“, trägt Anwesende und Anlass ein und unterschreibt am Bildschirm. Erinnerung nach 3 Tagen (höchstens 3). Fehlt ein Zusatzbeleg, ist die Übergabe an Habel gesperrt; der Organisator kann einen Beleg mit Begründung auf „Entfällt“ setzen.",
         "Zunächst nur für Reise 26-030 im Testbetrieb (Mails an die Test-Adresse). Umschalten unter Einstellungen › Zusatzbelege Verpflegung.",
@@ -12378,10 +12381,13 @@ async def reise_zusatzbeleg_entfaellt(code: str, bid: int, request: Request):
     return RedirectResponse(f"/reise/{rcode}#zusatzbeleg", status_code=303)
 
 
-def _zusatz_einstellungen_seite(cfg: dict, ok: bool = False, fehler: list | None = None, test_adresse: str = "") -> str:
+def _zusatz_einstellungen_seite(cfg: dict, ok: bool = False, fehler: list | None = None, test_adresse: str = "",
+                                naechste_nr: int = 0) -> str:
     fehler_html = ('<div class="alert alert-err" style="margin-bottom:14px"><b>Bitte prüfen:</b><ul style="margin:6px 0 0 18px">'
                    + "".join(f"<li>{_bw_e(f)}</li>" for f in fehler) + "</ul></div>") if fehler else ""
-    ok_html = '<div class="alert alert-ok" style="margin-bottom:14px">Gespeichert.</div>' if ok else ""
+    ok_html = ('<div class="alert alert-ok" style="margin-bottom:14px">' +
+               ("Scharf geschaltet: Echtbetrieb für alle Reisen, Pflicht nur für Belege ab Nr. %s." % _bw_e(cfg.get(zb.S_AB, "")) if ok == "scharf"
+                else "Gespeichert.") + '</div>') if ok else ""
     echt = cfg.get(zb.S_ECHT) == "1"
     inhalt = f"""<h1 class="page-title">🍽 Zusatzbelege Verpflegung</h1>
     {ok_html}{fehler_html}
@@ -12393,6 +12399,10 @@ def _zusatz_einstellungen_seite(cfg: dict, ok: bool = False, fehler: list | None
           <input type="text" name="{zb.S_REISEN}" value="{_bw_e(cfg.get(zb.S_REISEN, ""))}" style="max-width:360px"
                  placeholder="26-030">
           <div class="form-hint">Reisecodes mit Komma getrennt (z. B. 26-030, 26-031). Alle Reisen: * (Stern). Leer = aus.</div></div>
+        <div class="form-group"><label>Gilt für Belege ab Nr.</label>
+          <input type="number" name="{zb.S_AB}" min="0" value="{_bw_e(cfg.get(zb.S_AB, "0"))}" style="max-width:160px">
+          <div class="form-hint">Ältere Belege brauchen keinen Zusatzbeleg (es sei denn, er liegt schon vor). 0 = alle Belege.
+            Die nächste neue Belegnummer wäre <b>{naechste_nr}</b>.</div></div>
         <div class="form-group"><label>Betrieb</label>
           <label class="bw-opt"><input type="radio" name="{zb.S_ECHT}" value="0"{"" if echt else " checked"}>
             Testbetrieb: alle Mails gehen an die Test-Adresse (nicht an die Reisenden)</label>
@@ -12408,6 +12418,14 @@ def _zusatz_einstellungen_seite(cfg: dict, ok: bool = False, fehler: list | None
           <div class="form-hint">Erscheint im PDF als „Firma des Bewirtenden“. Leer = Zeile entfällt.</div></div>
         <button class="btn btn-primary" type="submit">Speichern</button>
         <a href="/einstellungen" class="btn btn-secondary">Zurück</a>
+      </form>
+      <hr style="margin:20px 0;border:none;border-top:1px solid var(--border)">
+      <form method="post" action="/einstellungen/zusatzbeleg/scharf"
+            onsubmit="return confirm('Jetzt scharf schalten? Ab sofort bekommen Reisende für alle NEUEN Verpflegungsbelege (ab Nr. {naechste_nr}) eine Mail. Ältere Belege sind nicht betroffen.');">
+        <b>Scharf schalten</b>
+        <p style="font-size:12px;color:var(--muted);margin:4px 0 8px 0">Setzt auf einmal: alle Reisen, Echtbetrieb (Mails an die Reisenden) und den Stichtag
+          auf die nächste Belegnummer ({naechste_nr}). Test-Adresse und Firmenname bleiben unverändert.</p>
+        <button class="btn btn-primary" type="submit">Jetzt scharf schalten</button>
       </form></div></div>"""
     return shell("Zusatzbelege", f"{_BW_CSS}{inhalt}", "einstellungen")
 
@@ -12420,9 +12438,10 @@ def zusatzbeleg_einstellungen(request: Request, ok: str = ""):
     try:
         cfg = zb.einstellungen_laden(db)
         test_adresse = zb.test_empfaenger(db, cfg)
+        nr = zb.naechste_beleg_nr(db)
     finally:
         db.close()
-    return HTMLResponse(_zusatz_einstellungen_seite(cfg, ok=bool(ok), test_adresse=test_adresse))
+    return HTMLResponse(_zusatz_einstellungen_seite(cfg, ok=ok, test_adresse=test_adresse, naechste_nr=nr))
 
 
 @app.post("/einstellungen/zusatzbeleg/speichern", response_class=HTMLResponse)
@@ -12432,9 +12451,23 @@ async def zusatzbeleg_einstellungen_speichern(request: Request):
     form = await request.form()
     werte, fehler = zb.einstellungen_pruefen(form)
     if fehler:
-        return HTMLResponse(_zusatz_einstellungen_seite(werte, fehler=fehler), status_code=400)
+        db = get_db()
+        try:
+            nr = zb.naechste_beleg_nr(db)
+        finally:
+            db.close()
+        return HTMLResponse(_zusatz_einstellungen_seite(werte, fehler=fehler, naechste_nr=nr), status_code=400)
     zb.einstellungen_speichern(werte)
     return RedirectResponse("/einstellungen/zusatzbeleg?ok=1", status_code=303)
+
+
+@app.post("/einstellungen/zusatzbeleg/scharf")
+def zusatzbeleg_scharf_schalten(request: Request):
+    """Echtbetrieb für alle Reisen, Pflicht nur für Belege, die ab jetzt neu angelegt werden."""
+    if not ist_organisator(request):
+        return HTMLResponse(shell("Kein Zugriff", '<div class="alert alert-err">Nur Organisatoren.</div>'), status_code=403)
+    zb.scharf_schalten()
+    return RedirectResponse("/einstellungen/zusatzbeleg?ok=scharf", status_code=303)
 
 
 @app.get("/portal/{token}/bewirtung/neu", response_class=HTMLResponse)

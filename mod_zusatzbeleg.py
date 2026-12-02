@@ -27,7 +27,8 @@ S_REISEN = "zusatzbeleg_reisen"
 S_ECHT = "zusatzbeleg_echt"
 S_TESTMAIL = "zusatzbeleg_test_mail"
 S_FIRMA = "firma_name"
-STANDARD = {S_REISEN: "26-030", S_ECHT: "0", S_TESTMAIL: "", S_FIRMA: ""}
+S_AB = "zusatzbeleg_ab_beleg"          # Stichtag: Pflicht nur für Belege mit dieser Nummer oder höher (0 = alle)
+STANDARD = {S_REISEN: "26-030", S_ECHT: "0", S_TESTMAIL: "", S_FIRMA: "", S_AB: "0"}
 
 ERINNERUNG_NACH_TAGEN = 3
 MAX_ERINNERUNGEN = 3
@@ -105,8 +106,8 @@ def einstellungen_laden(db=None) -> dict:
         if eigene:
             db = get_db()
         cur = db.cursor()
-        cur.execute(f"SELECT schluessel, wert FROM {EINST_TABELLE} WHERE schluessel IN ({ph()},{ph()},{ph()},{ph()})",
-                    (S_REISEN, S_ECHT, S_TESTMAIL, S_FIRMA))
+        cur.execute(f"SELECT schluessel, wert FROM {EINST_TABELLE} WHERE schluessel IN ({ph()},{ph()},{ph()},{ph()},{ph()})",
+                    (S_REISEN, S_ECHT, S_TESTMAIL, S_FIRMA, S_AB))
         for r in cur.fetchall():
             cfg[_g(r, "schluessel", 0)] = _g(r, "wert", 1) if _g(r, "wert", 1) is not None else ""
         cur.close()
@@ -135,7 +136,11 @@ def einstellungen_pruefen(form) -> tuple[dict, list]:
     if len(firma) > 120:
         fehler.append("Der Firmenname ist zu lang (höchstens 120 Zeichen).")
     echt = "1" if (form.get(S_ECHT) or "") == "1" else "0"
-    return {S_REISEN: ", ".join(dict.fromkeys(teile)), S_ECHT: echt, S_TESTMAIL: mail, S_FIRMA: firma}, fehler
+    ab = (form.get(S_AB) or "0").strip() or "0"
+    if not ab.isdigit() or len(ab) > 9:
+        fehler.append("„Gilt für Belege ab Nr.“ muss eine ganze Zahl sein (0 = alle Belege).")
+        ab = "0"
+    return {S_REISEN: ", ".join(dict.fromkeys(teile)), S_ECHT: echt, S_TESTMAIL: mail, S_FIRMA: firma, S_AB: str(int(ab))}, fehler
 
 
 def einstellungen_speichern(werte: dict, db=None) -> None:
@@ -168,6 +173,32 @@ def ist_aktiv(cfg: dict, reise_code: str) -> bool:
 
 def echtbetrieb(cfg: dict) -> bool:
     return (cfg.get(S_ECHT) or "0") == "1"
+
+
+def scharf_schalten(db=None) -> dict:
+    """Echtbetrieb für alle Reisen, aber nur für Belege, die ab jetzt neu angelegt werden (Stichtag = nächste Belegnummer)."""
+    eigene = db is None
+    if eigene:
+        db = get_db()
+    try:
+        cur = db.cursor()
+        cur.execute("SELECT COALESCE(MAX(id),0) FROM belege")
+        ab = int(cur.fetchone()[0] or 0) + 1
+        cur.close()
+        werte = {S_REISEN: "*", S_ECHT: "1", S_AB: str(ab)}
+        einstellungen_speichern(werte, db)
+        return werte
+    finally:
+        if eigene:
+            db.close()
+
+
+def naechste_beleg_nr(db) -> int:
+    cur = db.cursor()
+    cur.execute("SELECT COALESCE(MAX(id),0) FROM belege")
+    n = int(cur.fetchone()[0] or 0) + 1
+    cur.close()
+    return n
 
 
 def aktive_reisen_codes(db, cfg: dict) -> list:
@@ -241,10 +272,16 @@ def uebersicht(db, reise_code: str, cfg: dict | None = None) -> dict:
     cur.close()
     reisende = _reisende(db, reise_code)
     out = []
+    try:
+        ab_id = int(cfg.get(S_AB) or 0)
+    except ValueError:
+        ab_id = 0
     for b in belege:
         bid = _g(b, "id", 0)
         a = anf.get(bid)
         st_zu = zu.get(bid)
+        if bid < ab_id and not (st_zu and st_zu[0] == "bestaetigt"):
+            continue                              # älter als der Stichtag: keine Pflicht
         if st_zu and st_zu[0] == "bestaetigt":
             status = "erledigt"
         elif a is not None and _g(a, "entfaellt", 5):
