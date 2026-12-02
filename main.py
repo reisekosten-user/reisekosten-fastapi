@@ -131,6 +131,9 @@ mod_doku.SESSION_QUELLE = SESSION_SECRET_HERKUNFT      # für die Prüfung der E
 # "zeit" = Datum und Uhrzeit der Auslieferung (Ortszeit), "aenderungen" = 2-3 kurze Zeilen
 # zur Vorgängerversion. APP_VERSION wird automatisch aus dem obersten Eintrag gelesen.
 VERSIONEN = [
+    {"version": "3.78", "zeit": "2026-12-02 13:30", "aenderungen": [
+        "Outlook-Aktualisierung kürzer: Wechselt ein Eintrag von Flug zu Zug (oder umgekehrt, z. B. Lufthansa Express Rail), steht in der Mail nur noch eine Zeile („Jetzt Zug statt Flug – Zeiten unverändert“) statt fünf Folgezeilen. Der Betreff nennt nur das Wesentliche („Aktualisiert (jetzt Zug): …“). In Aktualisierungs-Mails entfällt der überflüssige Satz „Bei Änderungen der Buchung wird dieser Termin automatisch aktualisiert“.",
+    ]},
     {"version": "3.77", "zeit": "2026-12-02 12:35", "aenderungen": [
         "Zusatzbelege Verpflegung: neuer Stichtag „Gilt für Belege ab Nr.“. Ältere Belege brauchen keinen Zusatzbeleg (außer er liegt schon vor), nur neue. Dazu der Knopf „Jetzt scharf schalten“ unter Einstellungen › Zusatzbelege Verpflegung: alle Reisen, Echtbetrieb, Stichtag = nächste Belegnummer.",
     ]},

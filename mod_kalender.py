@@ -971,12 +971,39 @@ def _ohne_kuerzel(titel) -> str:
     return re.sub(r"^\s*\d{2}-\d{3,}\s*·\s*", "", str(titel or "")).strip()
 
 
+def _art_aus_titel(titel) -> str | None:
+    t = str(titel or "")
+    if "🚆" in t:
+        return "Zug"
+    if "✈" in t:
+        return "Flug"
+    return None
+
+
+def _art_neutral(wert) -> str:
+    """Schreibt Flug und Zug gleich (Symbol, „Abflug/Abfahrt“, „Flug/Zug“, „Flughafen“, Flughafencode in Klammern), damit beim
+    Wechsel Flug ↔ Zug nur echte Unterschiede (Zeit, Gleis, Sitz …) übrig bleiben und nicht fünf Folgezeilen für dieselbe Sache."""
+    t = str(wert or "")
+    t = t.replace("✈️", "").replace("✈", "").replace("🚆", "")
+    t = re.sub(r"(?m)^Abflug:", "Abfahrt:", t)
+    t = re.sub(r"(?m)^Flug ", "Zug ", t)
+    t = re.sub(r"(?i)\bFlughafen\s+", "", t)
+    t = re.sub(r"\s*\([A-Z]{3}\)", "", t)
+    return "\n".join(" ".join(z.split()) for z in t.split("\n"))
+
+
 def aenderungen_ermitteln(alt: dict | None, neu: dict) -> list:
     """Lesbare Liste dessen, was sich zwischen der zuletzt gesendeten und der neuen Einladung für die Kollegen geändert hat
     (z. B. „Abflug: 18.11.2026, 06:20 → 18.11.2026, 07:05“). LEER = nichts Inhaltliches (nur Textbausteine,
     Erinnerungszeit, Leerzeichen) – dann wird keine Aktualisierung gesendet."""
     if not alt:
         return []
+    art_zeile = None
+    a_art, n_art = _art_aus_titel(alt.get("summary")), _art_aus_titel(neu.get("summary"))
+    if a_art and n_art and a_art != n_art:                   # v3.78: Flug ↔ Zug = EINE Zeile statt fünf Folgezeilen
+        art_zeile = "Jetzt %s statt %s" % (n_art, a_art)
+        alt = {**alt, **{k: _art_neutral(alt.get(k)) for k in ("summary", "description", "location")}}
+        neu = {**neu, **{k: _art_neutral(neu.get(k)) for k in ("summary", "description", "location")}}
     out = []
     if _ohne_kuerzel(alt.get("summary")) != _ohne_kuerzel(neu.get("summary")):   # Reisenummer vorn (seit v3.68) zählt nicht
         out.append("Titel: %s → %s" % (_kurz(alt.get("summary")), _kurz(neu.get("summary"))))
@@ -1031,6 +1058,8 @@ def aenderungen_ermitteln(alt: dict | None, neu: dict) -> list:
                                            "" if (neu.get("ganztag") or neu.get("serie")) else " (Berliner Zeit)"))
         elif any(alt.get(k) != neu.get(k) for k in ("serie", "anzahl", "tage", "ausnahmen", "abweichungen")):
             out.append("Serie: einzelne Tage geändert")
+    if art_zeile:
+        out.insert(0, art_zeile + (" – Zeiten unverändert" if not out else ""))
     return out
 
 
@@ -1040,6 +1069,9 @@ def _betreff_zusatz(aenderungen: list) -> str:
     for x in aenderungen:
         m = re.match(r"^([^:]{1,25}):", x)
         label = m.group(1).strip() if m else "Änderung"
+        mw = re.match(r"^Jetzt (Zug|Flug) statt", x)
+        if mw:
+            label = "jetzt " + mw.group(1)
         if label not in labels:
             labels.append(label)
     return (" (%s%s)" % (", ".join(labels[:3]), ", …" if len(labels) > 3 else "")) if labels else ""
@@ -1096,8 +1128,11 @@ def _sende_einladung(person: dict, reise: dict, z: dict, inhalt: dict, sequence:
         kopf = ("hier deine Terminserie zur Reise %s (ein Eintrag für alle Tage):" % reise["code"]) if wort == "Terminserie" \
             else "hier dein Kalendereintrag zur Reise %s:" % reise["code"]
         fuss = "Bitte in Outlook annehmen. Bei Änderungen der Buchung wird der Termin automatisch aktualisiert."
+    beschreibung = str(inhalt["description"] or "")
+    if aktualisierung and methode != "CANCEL":               # v3.78: in der Aktualisierungs-Mail ist der Satz überflüssig
+        beschreibung = "\n".join(z for z in beschreibung.split("\n") if not z.startswith("Bei Änderungen der Buchung"))
     text = "Hallo %s,\n\n%s\n\n%s\n\n%s\n\n%s\n\nViele Grüße" % (
-        vorname, kopf, inhalt["summary"], inhalt["description"], fuss)
+        vorname, kopf, inhalt["summary"], beschreibung, fuss)
     return sende_mail(ziel, betreff, text, ics=ics, ics_methode=methode)
 
 
