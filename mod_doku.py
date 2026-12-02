@@ -22,7 +22,7 @@ import re
 from html import escape as _esc
 
 # Für diese App-Version wurde das Handbuch zuletzt inhaltlich geprüft.
-DOKU_GEPRUEFT_FUER = "3.75"
+DOKU_GEPRUEFT_FUER = "3.76"
 
 TEILE = {
     "A": "Teil A – Anleitung für Reisende",
@@ -197,6 +197,7 @@ SEITEN = [
     ("/einstellungen/kreditkarten/ausland", "Kreditkarten-Belege Ausland: Liste zum Abgleich mit der VISA-Abrechnung", "b-kk"),
     ("/einstellungen/kreditkarten/ausland/csv", "Dieselbe Liste als CSV (Excel)", "b-kk"),
     ("/einstellungen/zuschlaege", "Zuschläge einstellen: Sätze, Nacht, Feiertage, Probe", "b-zuschlag"),
+    ("/einstellungen/zusatzbeleg", "Zusatzbelege Verpflegung: Reisen, Testbetrieb/Echtbetrieb, Test-Adresse, Firmenname", "b-zusatzbeleg"),
     ("/einstellungen/reise-pdfs", "Reise-PDFs: Dokumente hochladen, die in jede Reisemappe kommen (z. B. Krankenversicherung)", "b-reisemappe"),
     ("/einstellungen/reise-pdfs/{pid}/ansehen", "Ein hochgeladenes Reise-PDF ansehen", "b-reisemappe"),
     ("/einstellungen/mail-diagnose", "Mail-Diagnose: Postausgang Schritt für Schritt prüfen", "c-mail"),
@@ -212,6 +213,8 @@ SEITEN = [
     ("/portal/{token}/a1", "Eigene A1-Bescheinigung im Portal ansehen (nur bei Reisen in Europa)", "a-start"),
     ("/portal/{token}/reiseplan", "Reiseplan als PDF im Portal ansehen (immer aktuell)", "a-start"),
     ("/portal/{token}/visum/{vid}", "Eigenes Visum im Portal ansehen (nur für ein Land dieser Reise)", "a-start"),
+    ("/portal/{token}/zusatz", "Liste der Zusatzbelege zur Verpflegung (offen und erledigt)", "a-zusatzbeleg"),
+    ("/portal/{token}/zusatz/{beleg_id}", "Zusatzbeleg wählen: mit Gästen, nur Kollegen, nur ich (Link aus der Mail)", "a-zusatzbeleg"),
     ("/portal/{token}/bewirtung/neu", "Bewirtungsbeleg im Portal anlegen", "a-bewirtung"),
     ("/portal/{token}/bewirtung/{bid}/bearbeiten", "Bewirtungsbeleg-Entwurf bearbeiten", "a-bewirtung"),
     ("/portal/{token}/bewirtung/{bid}/pruefen", "Bewirtungsbeleg vor dem Bestätigen prüfen", "a-bewirtung"),
@@ -331,21 +334,35 @@ KAPITEL = [
         ("p", "Eine gespeicherte Fahrt löschst du so: Haken bei **🗑 löschen** setzen und unten speichern. Ein Datum ist nicht nötig."),
     ]},
     {"id": "a-bewirtung", "teil": "A", "titel": "Bewirtungsbeleg (Gäste eingeladen)", "bloecke": [
-        ("p", "Nur wenn du **Gäste** (z. B. Kunden) eingeladen hast. Eigene Mahlzeiten auf der Reise gehören **nicht** hierher. "
+        ("p", "Für **Gäste** (z. B. Kunden), die du eingeladen hast. Für Restaurant- und Verpflegungsbelege, zu denen eine Mail mit Link kam, "
+              "gilt das Kapitel „Zusatzbeleg zur Verpflegung“ (dort auch „nur Kollegen“ und „nur ich“). "
               "Die Rechnung oder der Kassenbon bleibt immer der Originalbeleg."),
         ("ol", [
             "**Zuerst den Originalbeleg hochladen** (Kapitel „Belege hochladen“).",
             "Im Portal bei „🍽 Bewirtungsbelege“ auf **+ Bewirtungsbeleg erstellen** tippen.",
             "Den Originalbeleg aus der Liste wählen. Tag, Ort, Betrag und Währung kommen automatisch aus dem Beleg.",
-            "**Anlass** und **Teilnehmer** (Gäste, Firma) eintragen.",
+            "**Anlass** (konkret, nicht nur „Geschäftsessen“) und **Teilnehmer** eintragen: jeder mit Vor- und Nachnamen, jeder Gast mit Firma.",
             "Nur wenn die Rechnung **mehr als die Bewirtung** enthält (z. B. Hotelrechnung mit Übernachtung und Abendessen): Im Feld **„Davon Bewirtung“** den Betrag der Bewirtung eintragen (z. B. 70,00). Ist die ganze Rechnung Bewirtung, das Feld **leer lassen**.",
-            "Speichern, auf der Prüfseite alles kontrollieren und **elektronisch bestätigen** (Haken, Name, optional Unterschrift).",
+            "Speichern, auf der Prüfseite alles kontrollieren und **elektronisch bestätigen** (Haken, Name und **gezeichnete Unterschrift** – Pflicht).",
         ]),
         ("p", "Mit „Davon Bewirtung“ weist der Abschluss Hotel und Bewirtung **getrennt** aus (z. B. Hotel 450 €, Bewirtung 70 €). Die Gesamtsumme der Reise bleibt unverändert."),
         ("p", "Nach dem Bestätigen ist der Beleg **gesperrt**. Eine Änderung ist nur als **neue Version** („Korrektur“) möglich. "
               "Du kannst den Bewirtungsbeleg jederzeit als PDF öffnen."),
         ("hinweis", "Hinweise erscheinen, sperren aber nichts: Bei Rechnungen ab 250 € muss auf der Rechnung der Name unserer Firma (des Bewirtenden) stehen – "
                     "bitte vor dem Bezahlen prüfen lassen. Liegt die Bewirtung mehr als 14 Tage zurück, erscheint eine Warnung (Beleg zeitnah erstellen)."),
+    ]},
+    {"id": "a-zusatzbeleg", "teil": "A", "titel": "Zusatzbeleg zur Verpflegung (Restaurantbelege)", "bloecke": [
+        ("p", "Zu **jedem Restaurant- und Verpflegungsbeleg** braucht die Firma einen kurzen, **unterschriebenen Zusatzbeleg**: wer dabei war und warum. "
+              "Das schreibt das Steuerrecht vor (§ 4 Abs. 5 EStG). Du bekommst dafür eine **Mail mit Link**; es dauert etwa zwei Minuten am Handy."),
+        ("ol", [
+            "Link in der Mail öffnen (oder im Portal die Meldung „Zusatzbeleg offen“ antippen).",
+            "Wählen: **Mit Gästen** (Kunden, Lieferanten, andere Externe), **Nur Kollegen** oder **Nur ich**.",
+            "Das Formular ist vorbereitet (Tag, Ort, Betrag kommen aus dem Beleg). Bei Gästen und Kollegen: **Anlass** konkret beschreiben und **alle Teilnehmer mit Vor- und Nachnamen** eintragen, Gäste zusätzlich mit **Firma**.",
+            "Prüfen und **bestätigen**: Haken, vollständiger Name und **Unterschrift mit Finger oder Maus**. Ohne Unterschrift geht es nicht.",
+        ]),
+        ("p", "Bitte **am selben Tag** ausfüllen, solange du dich genau erinnerst; das Finanzamt verlangt zeitnahe Angaben. "
+              "Nach dem Bestätigen ist der Zusatzbeleg gesperrt. Änderungen gehen nur als neue Version („Korrektur“)."),
+        ("hinweis", "Ohne Zusatzbeleg kann die Reise **nicht abgeschlossen** werden. Wenn du an einem Beleg gar nicht essen warst oder er keine Verpflegung ist, sag dem Organisator Bescheid: Er kann den Beleg mit Begründung auf „Entfällt“ setzen."),
     ]},
     {"id": "a-bargeld", "teil": "A", "titel": "Reisevorschuss und Bargeld", "bloecke": [
         ("p", "Die Karte **„💵 Reisevorschuss / Bargeld“** zeigt dein Bargeld-Konto der Reise."),
@@ -363,6 +380,8 @@ KAPITEL = [
             ["Portal-Link", "[[portal_tage]] Tage vor der Abreise", "Link speichern und Reisetage ausfüllen."],
             ["Outlook-Einladung", "Für jeden Flug, Zug, jedes Hotel (mit Adresse für Google Maps) und jeden Termin – wenn dein Organisator das für dich aktiviert hat",
              "Nichts. Änderungen und Stornos werden automatisch nachgeführt (aktualisierter oder abgesagter Termin)."],
+            ["Zusatzbeleg zur Verpflegung", "Nach der Prüfung eines Restaurant-/Verpflegungsbelegs durch den Organisator (nur bei Reisen, für die das eingeschaltet ist); Erinnerung nach 3 Tagen",
+             "Link öffnen, angeben wer dabei war und warum, am Bildschirm unterschreiben."],
             ["Verspätungs-Alarm", "Flug oder Zug ist ab 15 Minuten verspätet, storniert oder umgeleitet",
              "Nichts, nur zur Information. Auch die Organisatoren bekommen den Alarm."],
         ], [22, 38, 40]),
@@ -912,6 +931,31 @@ KAPITEL = [
         ("p", "Fehlt bei einem Flug der Flughafen-Code auf **beiden** Seiten oder heißt der Ort „Flughafen …“/„Airport“, wird er mitgezählt und mit „⚠ Flughafencode fehlt – bitte prüfen“ markiert. "
               "Stehen dieselben Flüge in zwei Belegen, entfernt die App sie **nicht** selbst: Ein roter Hinweis führt zu **Überschneidungen klären** (siehe Reiseplan), erst danach stimmt die Summe."),
         ("p", "**PDF** erzeugt die Reisekostenabrechnung. **📤 An Habel** führt zur Übergabe."),
+    ]},
+    {"id": "b-zusatzbeleg", "teil": "B", "titel": "Zusatzbelege Verpflegung (Organisator)", "bloecke": [
+        ("p", "Zu jedem Verpflegungs-/Restaurantbeleg fordert die App vom Reisenden einen unterschriebenen Zusatzbeleg an (Anwesende, Anlass, Unterschrift; Ablage wie ein Bewirtungsbeleg mit Zeitstempel und Prüfsumme). "
+              "Rechtsgrundlage: § 4 Abs. 5 Satz 1 Nr. 2 EStG, R 4.10 EStR und BMF-Schreiben vom 19.11.2025 (digitaler Eigenbeleg mit Unterschrift, zeitnah, nicht unbemerkt änderbar, verknüpft mit der Rechnung). "
+              "Aufbewahrung 8 Jahre."),
+        ("h3", "Ablauf"),
+        ("ol", [
+            "Ein Beleg der Reise ist als **Verpflegung/Bewirtung** erkannt, hat einen Betrag und ist von dir **als geprüft** markiert.",
+            "Die App sendet dem Reisenden **eine Mail** mit Link (bei mehreren offenen Belegen alle in einer Mail). Der Knopf **Jetzt senden / erinnern** auf der Reise-Seite sendet sofort, auch für noch ungeprüfte Belege.",
+            "Der Reisende wählt Gäste / nur Kollegen / nur ich, füllt aus und unterschreibt.",
+            "**Erinnerung** nach 3 Tagen, höchstens 3 Mal. Die Prüfung läuft im Minuten-Takt des Flug-Alert-Crons mit (keine zusätzliche Cron-Einrichtung).",
+            "Solange ein Zusatzbeleg fehlt, ist die **Übergabe an Habel gesperrt** (auch der Einzelversand dieses Belegs). Der Abschluss zeigt oben einen roten Hinweis, die ToDo-Liste eine Zeile.",
+        ]),
+        ("h3", "Reise-Seite"),
+        ("p", "Auf der Reise-Seite zeigt die Karte **„Zusatzbelege Verpflegung“** je Beleg: Status (offen, begonnen, unterschrieben, entfällt), Mailversand und Erinnerungen. "
+              "**Entfällt** (mit Begründung) nimmt einen Beleg aus der Pflicht, z. B. einen Snack ohne Restaurant; **Wieder fordern** macht das rückgängig."),
+        ("h3", "Einstellungen"),
+        ("p", "Unter **Einstellungen › Zusatzbelege Verpflegung**:"),
+        ("ul", [
+            "**Gilt für diese Reisen:** Reisecodes mit Komma (z. B. 26-030). Stern * = alle Reisen. Leer = aus. Standard: nur 26-030.",
+            "**Betrieb:** *Testbetrieb* schickt alle Mails an die **Test-Adresse** (Betreff beginnt mit „[TEST für …]“), *Echtbetrieb* an die Reisenden.",
+            "**Test-Adresse:** leer = E-Mail von Ralf Dießlin aus der Mitarbeiterliste.",
+            "**Firmenname:** erscheint im PDF als „Firma des Bewirtenden“.",
+        ]),
+        ("hinweis", "Im Testbetrieb enthält der Link das Portal des Reisenden. Wer ihn öffnet, bestätigt unter dessen Namen (der Name muss zur Bestätigung eingegeben werden)."),
     ]},
     {"id": "b-zuschlag", "teil": "B", "titel": "Arbeitsstunden und Zuschläge", "bloecke": [
         ("p", "Die Reisenden tragen im Portal je Tag **Reisezeit** und **Arbeitszeit** (von–bis) ein. Daraus rechnet die App **Stunden und Zuschläge** aus. "

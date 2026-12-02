@@ -10,7 +10,7 @@ verknüpft, elektronisch genehmigt oder unterschrieben, zeitnah erstellt, mit Ze
 protokolliert und nachträglich nicht unbemerkt änderbar ist.
 
 Umsetzung hier:
-  - Entwurf -> Bestätigung (Haken, vollständiger Name, optionale Unterschrift) -> gesperrt.
+  - Entwurf -> Bestätigung (Haken, vollständiger Name, gezeichnete Unterschrift Pflicht) -> gesperrt.
   - Bei der Bestätigung: Zeitstempel (UTC), IP, Browserkennung und SHA-256-Prüfsumme über
     alle Inhalte werden gespeichert. Die Prüfsumme lässt sich jederzeit neu berechnen.
   - Korrekturen nur als neue Version; die alte Version bleibt samt PDF erhalten.
@@ -33,7 +33,21 @@ SPALTEN = ["id", "reise_code", "kuerzel", "nummer", "version", "ersetzt_id", "st
            "hauptbeleg_id", "eigenbeleg", "eigenbeleg_begruendung", "datum", "ort", "anlass",
            "teilnehmer_json", "betrag", "trinkgeld", "waehrung", "bestaetigt_am",
            "bestaetigt_name", "bestaetigt_ip", "bestaetigt_agent", "signatur_png",
-           "pruefsumme", "beleg_id", "s3_pdf", "teilbetrag"]
+           "pruefsumme", "beleg_id", "s3_pdf", "teilbetrag", "art"]
+
+# Art des Zusatzbelegs: mit Gästen (echte Bewirtung), nur Kollegen, nur der Reisende selbst
+ARTEN = {
+    "gaeste": "Bewirtung mit Gästen",
+    "kollegen": "Verpflegung nur mit Kollegen",
+    "ich": "Eigene Verpflegung (keine weiteren Personen)",
+}
+ANLASS_EIGEN = "Eigene Verpflegung auf Dienstreise, keine weiteren Personen"
+_VAGE_ANLAESSE = {
+    "geschaeftsessen", "geschaeftlich", "geschaeftlicher anlass", "bewirtung", "besprechung", "essen", "meeting",
+    "mittagessen", "abendessen", "kundentermin", "kundenessen", "teamessen", "dienstreise", "gespraech",
+    "geschaeftsgespraech", "arbeitsessen", "kundenpflege", "kundenpflege geschaeftsessen", "geschaeftsessen mit kunden",
+    "essen mit kunden", "essen mit kunde", "abendessen mit kunden", "mittagessen mit kunden",
+}
 
 
 # ── Hilfsfunktionen ───────────────────────────────────────────────────────────
@@ -84,6 +98,7 @@ def _row(r) -> dict:
     d["teilbetrag"] = _num(d["teilbetrag"])
     d["datum"] = _iso(d["datum"])
     d["eigenbeleg"] = bool(d["eigenbeleg"])
+    d["art"] = d.get("art") if d.get("art") in ARTEN else "gaeste"
     try:
         d["teilnehmer"] = json.loads(d["teilnehmer_json"] or "[]")
     except Exception:
@@ -118,9 +133,20 @@ def zahl_parsen(text: str | None) -> float | None:
     return v if v >= 0 else None
 
 
+def anlass_pruefen(text: str | None) -> str | None:
+    """Der Anlass muss konkret sein (BMF: Anlass der Bewirtung), „Geschäftsessen“ allein genügt nicht."""
+    t = (text or "").strip()
+    f = _falten(t)
+    if len(t) < 10 or len(f.split()) < 3 or f in _VAGE_ANLAESSE:
+        return ("Bitte den Anlass genauer beschreiben: worum ging es und mit wem "
+                "(z. B. „Projektbesprechung Anlage 3 mit Firma Muster“). „Geschäftsessen“ allein genügt nicht.")
+    return None
+
+
 def validieren(d: dict) -> list[str]:
     """Pflichtangaben laut BMF: Ort, Tag, Teilnehmer, Anlass, Höhe und immer ein Originalbeleg
-    (das darf auch ein selbst erstellter Eigenbeleg sein)."""
+    (das darf auch ein selbst erstellter Eigenbeleg sein). Je nach Art strenger (Gäste) oder knapper (nur ich)."""
+    art = d.get("art") if d.get("art") in ARTEN else "gaeste"
     f = []
     if not d.get("datum"):
         f.append("Bitte das Datum der Bewirtung angeben.")
@@ -132,11 +158,21 @@ def validieren(d: dict) -> list[str]:
             f.append("Das Datum der Bewirtung ist ungültig.")
     if not (d.get("ort") or "").strip():
         f.append("Bitte Ort bzw. Restaurant angeben.")
-    if len((d.get("anlass") or "").strip()) < 5:
-        f.append("Bitte den Anlass der Bewirtung angeben (z. B. Projektbesprechung mit Kunde X).")
     tn = d.get("teilnehmer") or []
-    if len(tn) < 2:
-        f.append("Bitte mindestens zwei Teilnehmer mit Namen angeben (der Bewirtende gehört dazu).")
+    if art == "ich":
+        if not tn:
+            f.append("Bitte deinen Namen als Teilnehmer eintragen.")
+    else:
+        fa = anlass_pruefen(d.get("anlass"))
+        if fa:
+            f.append(fa)
+        if len(tn) < 2:
+            f.append("Bitte mindestens zwei Teilnehmer mit Namen angeben (der Bewirtende gehört dazu).")
+        for i, p in enumerate(tn, start=1):
+            if len(_falten(p.get("name")).split()) < 2:
+                f.append(f"Teilnehmer {i}: Bitte Vor- und Nachnamen angeben.")
+            if art == "gaeste" and i > 1 and not (p.get("firma") or "").strip():
+                f.append(f"Teilnehmer {i} ({p.get('name')}): Bitte die Firma des Gastes angeben.")
     if d.get("betrag") is None:
         f.append("Bitte den Betrag angeben.")
     teil = d.get("teilbetrag")
@@ -152,6 +188,18 @@ def validieren(d: dict) -> list[str]:
         f.append("Bitte den Originalbeleg wählen oder hochladen. Jede Bewirtung braucht einen Originalbeleg "
                  "(gibt es keine Rechnung, bitte einen selbst erstellten Eigenbeleg hochladen).")
     return f
+
+
+def bestaetigungstext(art: str | None) -> str:
+    """Satz, den der Reisende mit Haken und Unterschrift bestätigt (Seite und PDF)."""
+    if art == "kollegen":
+        return ("Ich bestätige, dass die Angaben vollständig und richtig sind und die Verpflegung "
+                "geschäftlich veranlasst war. Es waren nur Mitarbeiter der Firma dabei.")
+    if art == "ich":
+        return ("Ich bestätige, dass die Angaben richtig sind und es sich um meine eigene Verpflegung auf der "
+                "Dienstreise handelt. Es wurden keine weiteren Personen bewirtet.")
+    return ("Ich bestätige, dass die Angaben vollständig und richtig sind und die Bewirtung "
+            "geschäftlich veranlasst war.")
 
 
 # ── Prüfsumme ─────────────────────────────────────────────────────────────────
@@ -174,6 +222,8 @@ def pruefsumme_berechnen(d: dict) -> str:
     }
     if d.get("teilbetrag") is not None:       # nur wenn gesetzt: Prüfsummen älterer Belege bleiben gültig
         kern["teilbetrag"] = round(float(d["teilbetrag"]), 2)
+    if d.get("art") in ARTEN and d["art"] != "gaeste":     # nur wenn abweichend: Prüfsummen älterer Belege bleiben gültig
+        kern["art"] = d["art"]
     text = json.dumps(kern, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -298,18 +348,19 @@ def entwurf_speichern(db, d: dict, bid: int | None = None) -> int:
              (d.get("eigenbeleg_begruendung") or "").strip() or None,
              d.get("datum"), (d.get("ort") or "").strip(), (d.get("anlass") or "").strip(),
              json.dumps(d.get("teilnehmer") or [], ensure_ascii=False),
-             d.get("betrag"), d.get("trinkgeld"), d.get("waehrung") or "EUR", d.get("teilbetrag"))
+             d.get("betrag"), d.get("trinkgeld"), d.get("waehrung") or "EUR", d.get("teilbetrag"),
+             d.get("art") if d.get("art") in ARTEN else "gaeste")
     if bid:
         cur.execute(f"""UPDATE bewirtungen SET hauptbeleg_id={P}, eigenbeleg={P}, eigenbeleg_begruendung={P},
                         datum={P}, ort={P}, anlass={P}, teilnehmer_json={P}, betrag={P}, trinkgeld={P},
-                        waehrung={P}, teilbetrag={P} WHERE id={P} AND status='entwurf'""", werte + (bid,))
+                        waehrung={P}, teilbetrag={P}, art={P} WHERE id={P} AND status='entwurf'""", werte + (bid,))
         neu_id = bid
     else:
         nummer = nummer_vergeben(db, d["reise_code"])
         sql = f"""INSERT INTO bewirtungen (reise_code, kuerzel, nummer, version, status,
                   hauptbeleg_id, eigenbeleg, eigenbeleg_begruendung, datum, ort, anlass,
-                  teilnehmer_json, betrag, trinkgeld, waehrung, teilbetrag)
-                  VALUES ({P},{P},{P},1,'entwurf',{P},{P},{P},{P},{P},{P},{P},{P},{P},{P},{P})"""
+                  teilnehmer_json, betrag, trinkgeld, waehrung, teilbetrag, art)
+                  VALUES ({P},{P},{P},1,'entwurf',{P},{P},{P},{P},{P},{P},{P},{P},{P},{P},{P},{P})"""
         args = (d["reise_code"], d["kuerzel"], nummer) + werte
         if is_postgres():
             cur.execute(sql + " RETURNING id", args)
@@ -335,13 +386,13 @@ def korrektur_starten(db, bid: int) -> int:
     P = ph()
     sql = f"""INSERT INTO bewirtungen (reise_code, kuerzel, nummer, version, ersetzt_id, status,
               hauptbeleg_id, eigenbeleg, eigenbeleg_begruendung, datum, ort, anlass, teilnehmer_json,
-              betrag, trinkgeld, waehrung, beleg_id, teilbetrag)
-              VALUES ({P},{P},{P},{P},{P},'entwurf',{P},{P},{P},{P},{P},{P},{P},{P},{P},{P},{P},{P})"""
+              betrag, trinkgeld, waehrung, beleg_id, teilbetrag, art)
+              VALUES ({P},{P},{P},{P},{P},'entwurf',{P},{P},{P},{P},{P},{P},{P},{P},{P},{P},{P},{P},{P})"""
     # Eigenbeleg-Ausnahme und eigenes Trinkgeld gibt es nicht mehr: eine Korrektur braucht immer einen Originalbeleg
     args = (alt["reise_code"], alt["kuerzel"], alt["nummer"], alt["version"] + 1, bid,
             alt["hauptbeleg_id"], False, None, alt["datum"],
             alt["ort"], alt["anlass"], json.dumps(alt["teilnehmer"], ensure_ascii=False),
-            alt["betrag"], None, alt["waehrung"], alt["beleg_id"], alt.get("teilbetrag"))
+            alt["betrag"], None, alt["waehrung"], alt["beleg_id"], alt.get("teilbetrag"), alt.get("art") or "gaeste")
     if is_postgres():
         cur.execute(sql + " RETURNING id", args)
         neu_id = cur.fetchone()[0]
@@ -379,7 +430,7 @@ def datum_de(iso) -> str:
         return "–"
 
 
-def pdf_bauen(d: dict, klarname: str, hauptbeleg: dict | None) -> bytes:
+def pdf_bauen(d: dict, klarname: str, hauptbeleg: dict | None, firma: str = "") -> bytes:
     """Bewirtungsbeleg als PDF (nur Eigenbeleg-Seite; der Originalbeleg liegt als eigener Beleg vor)."""
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4
@@ -400,17 +451,23 @@ def pdf_bauen(d: dict, klarname: str, hauptbeleg: dict | None) -> bytes:
     buf = io.BytesIO()
     doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=18 * mm, rightMargin=18 * mm,
                             topMargin=16 * mm, bottomMargin=16 * mm,
-                            title=f"Bewirtungsbeleg {d['nummer']}", author="Herrhammer Reisekosten")
-    story = [Paragraph(f"Bewirtungsbeleg {_esc(d['nummer'])}{version_txt}", styles["Title"]),
-             Paragraph("Angaben zur Bewirtung aus geschäftlichem Anlass (Eigenbeleg zum "
-                       "Rechnungsbeleg)", klein), Spacer(1, 6)]
+                            title=f"Zusatzbeleg {d['nummer']}", author="Herrhammer Reisekosten")
+    art = d.get("art") if d.get("art") in ARTEN else "gaeste"
+    titel = "Bewirtungsbeleg" if art == "gaeste" else "Zusatzbeleg Verpflegung"
+    untertitel = ("Angaben zur Bewirtung aus geschäftlichem Anlass (Eigenbeleg zum Rechnungsbeleg)" if art == "gaeste"
+                  else "Angaben zur Verpflegung auf der Dienstreise (Zusatzbeleg zum Rechnungsbeleg)")
+    story = [Paragraph(f"{titel} {_esc(d['nummer'])}{version_txt}", styles["Title"]),
+             Paragraph(untertitel, klein), Spacer(1, 6)]
 
     def zeile(k, v):
         return [Paragraph(f"<b>{_esc(k)}</b>", normal), Paragraph(_esc(v), normal)]
 
     kopf = [zeile("Reise", d["reise_code"]),
-            zeile("Bewirtender (Mitarbeiter)", klarname),
-            zeile("Tag der Bewirtung", datum_de(d.get("datum"))),
+            zeile("Art", ARTEN[art]),
+            zeile("Bewirtender (Mitarbeiter)", klarname)]
+    if firma:
+        kopf.append(zeile("Firma des Bewirtenden", firma))
+    kopf += [zeile("Tag der Bewirtung", datum_de(d.get("datum"))),
             zeile("Ort / Restaurant", d.get("ort")),
             zeile("Anlass der Bewirtung", d.get("anlass"))]
     t = Table(kopf, colWidths=[52 * mm, 122 * mm])
@@ -445,9 +502,7 @@ def pdf_bauen(d: dict, klarname: str, hauptbeleg: dict | None) -> bytes:
             f"<b>{_esc(d['nummer'])}</b> eindeutig zugeordnet.", normal))
 
     story.append(Paragraph("Elektronische Bestätigung", h2))
-    story.append(Paragraph(
-        "Ich bestätige, dass die vorstehenden Angaben vollständig und richtig sind und die Bewirtung "
-        "geschäftlich veranlasst war.", normal))
+    story.append(Paragraph(_esc(bestaetigungstext(art)), normal))
     bestaetigt = [
         ["Bestätigt von", _esc(d.get("bestaetigt_name"))],
         ["Zeitpunkt", lokal_text(d.get("bestaetigt_am")) + "  (UTC: " + _esc(d.get("bestaetigt_am")) + ")"],
@@ -512,6 +567,8 @@ def bestaetigen(db, bid: int, klarname: str, name_eingabe: str, haken: bool,
     if not namen_gleich(name_eingabe, klarname):
         raise ValueError(f"Bitte den vollständigen Namen eingeben, so wie er im System steht: {klarname}")
     signatur = signatur_pruefen(signatur_data_url)
+    if not signatur:
+        raise ValueError("Bitte unterschreiben: Die gezeichnete Unterschrift ist Pflicht (mit Finger oder Maus im Feld).")
 
     d["bestaetigt_am"] = jetzt_utc_iso()
     d["bestaetigt_name"] = klarname      # Name wie im System (die Eingabe wurde oben verglichen)
@@ -524,7 +581,12 @@ def bestaetigen(db, bid: int, klarname: str, name_eingabe: str, haken: bool,
     if d["hauptbeleg_id"] and (not haupt or haupt["reise_code"] != d["reise_code"]):
         raise ValueError("Der gewählte Beleg gehört nicht zu dieser Reise.")
 
-    pdf = pdf_bauen(d, klarname, haupt)
+    try:
+        import mod_zusatzbeleg
+        firma = (mod_zusatzbeleg.einstellungen_laden(db).get("firma_name") or "").strip()
+    except Exception:
+        firma = ""
+    pdf = pdf_bauen(d, klarname, haupt, firma)
     s3_key = f"bewirtung/{d['reise_code']}/{d['nummer']}_v{d['version']}.pdf"
     mod_beleg.s3_upload(s3_key, pdf)
 

@@ -37,6 +37,7 @@ import mod_reisepdf
 import mod_visa
 import mod_abwicklung as abw
 import mod_vorbereitung as vorb
+import mod_zusatzbeleg as zb
 import mod_aufraeumen
 import mod_visum
 import mod_doku
@@ -130,6 +131,11 @@ mod_doku.SESSION_QUELLE = SESSION_SECRET_HERKUNFT      # für die Prüfung der E
 # "zeit" = Datum und Uhrzeit der Auslieferung (Ortszeit), "aenderungen" = 2-3 kurze Zeilen
 # zur Vorgängerversion. APP_VERSION wird automatisch aus dem obersten Eintrag gelesen.
 VERSIONEN = [
+    {"version": "3.76", "zeit": "2026-12-02 10:17", "aenderungen": [
+        "Neu: Unterschriebener Zusatzbeleg zu jedem Restaurant-/Verpflegungsbeleg. Der Reisende bekommt eine Mail mit Link, wählt „Mit Gästen“, „Nur Kollegen“ oder „Nur ich“, trägt Anwesende und Anlass ein und unterschreibt am Bildschirm. Erinnerung nach 3 Tagen (höchstens 3). Fehlt ein Zusatzbeleg, ist die Übergabe an Habel gesperrt; der Organisator kann einen Beleg mit Begründung auf „Entfällt“ setzen.",
+        "Zunächst nur für Reise 26-030 im Testbetrieb (Mails an die Test-Adresse). Umschalten unter Einstellungen › Zusatzbelege Verpflegung.",
+        "Strengere Prüfung bei Bewirtungsbelegen: Anlass muss konkret sein (nicht nur „Geschäftsessen“), Teilnehmer mit Vor- und Nachnamen, bei Gästen mit Firma. Die gezeichnete Unterschrift ist jetzt Pflicht (bisher optional). Das PDF nennt die Art und die Firma des Bewirtenden.",
+    ]},
     {"version": "3.75", "zeit": "2026-11-30 21:37", "aenderungen": [
         "Lufthansa Express Rail (z. B. LH3455/LH3460 Würzburg ↔ Frankfurt in einem Flugbeleg) wird je Segment als Zug erkannt: Kalender („Zug“, „Abfahrt“, „Gleis“) und Abschluss (nicht als Flug gezählt). Neu: Bahnhofs-Code QWU und die Regel „nur eine Seite hat einen Flughafen-Code“.",
         "Wird aus einem Flug ein Zug (oder umgekehrt), bekommt der Kollege eine Aktualisierung des bestehenden Eintrags statt Absage plus neuer Einladung. Schon beendete Einträge werden still nachgezogen.",
@@ -957,6 +963,7 @@ async def startup():
     bewirtung_kosten_reparieren()
     habel_einzel_spalte_sichern()
     spalte_sichern("bewirtungen", "teilbetrag", "NUMERIC(10,2)")
+    spalte_sichern("bewirtungen", "art", "TEXT DEFAULT 'gaeste'")
     spalte_sichern("vma_tage", "satz_hinweis", "TEXT")
     for _zf in ("reise_beginn_zone", "reise_ende_zone", "arbeit_beginn_zone", "arbeit_ende_zone"):
         spalte_sichern("reisetage_person", _zf, "TEXT")
@@ -984,6 +991,7 @@ async def startup():
     mod_visa.tabelle_sichern()
     abw.tabelle_sichern()
     vorb.tabelle_sichern()
+    zb.tabelle_sichern()
     try:
         n_mwst = mod_beleg.mwst_flug_bahn_reparieren()
         if n_mwst:
@@ -2664,6 +2672,9 @@ def habel_hindernisse(info: dict) -> list:
     if info["ohne_original"]:
         h.append("Für diese Belege ist kein Original-Dokument gespeichert: %s."
                  % ", ".join("#%s" % b["id"] for b in info["ohne_original"]))
+    zusatz = zb.offene_fuer_reise(((info.get("reise") or {}).get("code")) or "")
+    if zusatz:
+        h.append(zb.sperrtext(zusatz))
     return h
 
 
@@ -3121,6 +3132,8 @@ def reise_habel_beleg_senden(code: str, bid: int, request: Request, erneut: str 
         return HTMLResponse(_habel_einzel_ergebnis_seite(rcode, bid, fehler=[
             "Dieser Beleg gehört nicht zu dieser Reise oder ist keine Rechnung/Quittung."]), status_code=404)
     fehler = habel_einzel_hindernisse(b)
+    if not fehler and any(o["id"] == bid for o in zb.offene_fuer_reise(rcode)):
+        fehler.append("Zu diesem Verpflegungsbeleg fehlt noch der unterschriebene Zusatzbeleg (Anwesende und Anlass).")
     if not fehler and (b["einzel_am"] or b["gesendet_am"]) and not erneut:
         fehler.append("Dieser Beleg wurde schon an Habel gesendet. Zum erneuten Senden bitte den Knopf erneut bestätigen.")
     daten = None
@@ -5595,7 +5608,11 @@ def reise_abschluss(code: str):
         gruppen_html = deckung_mod.gruppen_uebersicht_html(kat["deckung"], deck_by_id)
         gruppen_block_html = f'<div style="margin-top:16px">{gruppen_html}</div>' if gruppen_html else ""
 
+        _zb_offen = zb.offene_fuer_reise(rcode)
+        zb_banner = (f'<div class="alert alert-err" style="margin-bottom:16px"><b>Abschluss gesperrt:</b> {_bw_e(zb.sperrtext(_zb_offen))} '
+                     f'<a href="/reise/{rcode}#zusatzbeleg" style="font-weight:600">Zur Reise →</a></div>') if _zb_offen else ""
         content = f"""
+        {zb_banner}
         <div style="display:flex;align-items:flex-start;justify-content:space-between;
                     margin-bottom:20px;flex-wrap:wrap;gap:12px">
           <div style="display:flex;gap:14px;align-items:flex-start">
@@ -6540,6 +6557,15 @@ def todo_liste_laden() -> list:
                 "text": f'Visum-Vorschlag prüfen ({len(vv)})',
                 "sub": ", ".join(mod_visum.todo_text(t) for t in vv[:3]) + (" …" if len(vv) > 3 else ""),
                 "url": f"/beleg/{vv[0]['id']}#visum" if len(vv) == 1 else "/todo"})
+    except Exception: pass
+
+    try:
+        # 10. Zusatzbelege zur Verpflegung fehlen (Abschluss gesperrt)
+        for t in zb.alle_offenen():
+            aufgaben.append({"icon": "🍽", "prio": "warn",
+                "text": f'Zusatzbeleg Verpflegung fehlt bei {t["reise_code"]} ({t["anzahl"]})',
+                "sub": "Anwesende, Anlass und Unterschrift – ohne sie ist der Abschluss gesperrt",
+                "url": f'/reise/{t["reise_code"]}#zusatzbeleg'})
     except Exception: pass
 
     try:
@@ -9780,6 +9806,7 @@ def reise_detail(code: str, request: Request):
         {_aenderungs_banner_fuer_reise(rcode)}
         {_ueberschneidungs_banner_fuer_reise(rcode)}
         {vorbereitung_html}
+        {_zusatz_karte_fuer_reise(rcode) if ist_organisator(request) else ""}
         <div style="display:flex;align-items:flex-start;gap:16px;margin-bottom:20px;flex-wrap:wrap">
           <div style="flex:1">
             <div style="font-family:monospace;font-size:13px;color:var(--muted);margin-bottom:4px">{rcode}</div>
@@ -11491,6 +11518,12 @@ def cron_flug_alerts_route(key: str = ""):
         result["kalender"] = kal.kalender_abgleich()
     except Exception as e:
         result["kalender"] = {"fehler": str(e)}
+    try:   # v3.76: Zusatzbelege zur Verpflegung anfordern bzw. erinnern (nur für Reisen, die in den Einstellungen stehen)
+        zb_erg = zb.lauf()
+        if zb_erg.get("gesendet") or zb_erg.get("fehler"):
+            result["zusatzbeleg"] = zb_erg
+    except Exception as e:
+        result["zusatzbeleg"] = {"fehler": str(e)}
     try:   # v3.68: amtliche VMA-Sätze automatisch holen (monatlich / nach Jahreswechsel; sonst nur eine kleine Prüfung)
         vma_erg = vma_auto_import()
         if vma_erg.get("importiert") or vma_erg.get("fehler"):
@@ -11798,9 +11831,10 @@ _BW_FORM_JS = """<script>
   var add=document.getElementById('bw_tn_add');
   if(add){ add.addEventListener('click',function(){
     var box=document.getElementById('bw_tn'); var n=box.children.length+1;
+    var art=form.getAttribute('data-art')||'gaeste';
     var row=document.createElement('div'); row.className='bw-tn-row';
-    row.innerHTML='<input type="text" name="tn_name" placeholder="Name des Gastes" maxlength="120">'
-      +'<input type="text" name="tn_firma" placeholder="Firma (optional)" maxlength="120">';
+    row.innerHTML='<input type="text" name="tn_name" placeholder="'+(art==='kollegen'?'Vor- und Nachname des Kollegen':'Vor- und Nachname des Gastes')+'" maxlength="120">'
+      +'<input type="text" name="tn_firma" placeholder="'+(art==='gaeste'?'Firma (Pflicht)':'Abteilung (optional)')+'" maxlength="120">';
     box.appendChild(row);
   }); }
 })();
@@ -11825,7 +11859,13 @@ _BW_SIG_JS = """<script>
   document.getElementById('bw_sig_clear').addEventListener('click',function(){
     ctx.clearRect(0,0,c.width,c.height); hat=false; document.getElementById('bw_sig_data').value='';
   });
-  document.getElementById('bw_best_form').addEventListener('submit',function(){
+  document.getElementById('bw_best_form').addEventListener('submit',function(ev){
+    if(!hat && c.getAttribute('data-pflicht')==='1'){
+      ev.preventDefault();
+      var m=document.getElementById('bw_sig_fehler'); if(m){m.style.display='block';}
+      c.scrollIntoView({behavior:'smooth',block:'center'});
+      return;
+    }
     if(hat){document.getElementById('bw_sig_data').value=c.toDataURL('image/png');}
   });
 })();
@@ -11900,13 +11940,27 @@ def _bw_portal_karte(token: str, info: dict) -> str:
                    f'color:inherit;text-decoration:none"><span><b>{_bw_e(d["nummer"])}</b>{v}<br>'
                    f'<span style="color:var(--muted);font-size:12px">{bw.datum_de(d["datum"])} · '
                    f'{_bw_e(d["ort"] or "–")}</span></span>{_bw_status_badge(d)}</a>')
+    zusatz_hinweis = ""
+    try:
+        _db = get_db()
+        try:
+            _offen = zb.offene_fuer_person(_db, info["reise_code"], info["kuerzel"])
+        finally:
+            _db.close()
+        if _offen:
+            zusatz_hinweis = (f'<a href="/portal/{token}/zusatz" class="alert alert-warn" style="display:block;margin:0 0 10px 0;'
+                              f'text-decoration:none;font-size:13px"><b>⚠ {len(_offen)} Zusatzbeleg{"e" if len(_offen) != 1 else ""} '
+                              f'zur Verpflegung offen</b> – wer war dabei, warum, Unterschrift. Jetzt ausfüllen →</a>')
+    except Exception:
+        pass
     return f"""<div class="card" style="margin-bottom:16px">
       <div class="card-header"><span class="card-title">🍽 Bewirtungsbelege</span></div>
       <div class="card-body">
+        {zusatz_hinweis}
         <p style="font-size:12px;color:var(--muted);margin:0 0 10px 0">
-          Wenn du Gäste (z. B. Kunden) eingeladen hast: Anlass und Teilnehmer hier eintragen und
-          bestätigen. Die Rechnung bzw. der Kassenbon bleibt der Originalbeleg. Eigene Mahlzeiten
-          auf der Reise gehören <b>nicht</b> hierher.</p>
+          Zu Restaurant- und Verpflegungsbelegen brauchen wir einen unterschriebenen Zusatzbeleg (wer war dabei,
+          warum). Wenn dafür eine Mail mit Link kam, bitte darüber ausfüllen. Gäste eingeladen? Dann kannst du hier
+          auch selbst einen Bewirtungsbeleg anlegen. Die Rechnung bzw. der Kassenbon bleibt der Originalbeleg.</p>
         {zeilen}
         <a href="/portal/{token}/bewirtung/neu" class="btn btn-secondary"
            style="width:100%;display:block;text-align:center;margin-top:10px">+ Bewirtungsbeleg erstellen</a>
@@ -11933,17 +11987,52 @@ def _bw_form_seite(token: str, info: dict, d: dict, fehler: list, bid: int | Non
     waehr_opts = "".join(f'<option value="{w}"{" selected" if w == (d.get("waehrung") or "EUR") else ""}>{w}</option>'
                          for w in waehr)
 
+    art = d.get("art") if d.get("art") in bw.ARTEN else "gaeste"
     tn = list(d.get("teilnehmer") or [])
     if not tn:
         tn = [{"name": info["klarname"], "firma": ""}]
     while len(tn) < 2:
         tn.append({"name": "", "firma": ""})
+    ph_name = "Vor- und Nachname des Kollegen" if art == "kollegen" else "Vor- und Nachname des Gastes"
+    ph_firma = "Firma (Pflicht)" if art == "gaeste" else "Abteilung (optional)"
     tn_html = "".join(
         f'<div class="bw-tn-row"><input type="text" name="tn_name" value="{_bw_e(p.get("name"))}" '
-        f'placeholder="{"Dein Name" if i == 1 else "Name des Gastes"}" maxlength="120">'
+        f'placeholder="{"Dein Name" if i == 1 else ph_name}" maxlength="120">'
         f'<input type="text" name="tn_firma" value="{_bw_e(p.get("firma"))}" '
-        f'placeholder="Firma (optional)" maxlength="120"></div>'
+        f'placeholder="{"Firma (optional)" if i == 1 else ph_firma}" maxlength="120"></div>'
         for i, p in enumerate(tn, start=1))
+    if art == "ich":
+        anlass_tn_html = (
+            '<div style="margin-top:18px;padding:10px;background:#f1f5f9;border-radius:8px;font-size:13px">'
+            f'<b>Eigene Verpflegung:</b> Es waren keine weiteren Personen dabei. Teilnehmer: <b>{_bw_e(info["klarname"])}</b>.'
+            f'<input type="hidden" name="anlass" value="{_bw_e(bw.ANLASS_EIGEN)}">'
+            f'<input type="hidden" name="tn_name" value="{_bw_e(info["klarname"])}">'
+            '<input type="hidden" name="tn_firma" value=""></div>')
+    else:
+        if art == "kollegen":
+            tn_hinweis = ("Du bist schon eingetragen. Trage die Kollegen mit Vor- und Nachnamen ein. "
+                          "Es dürfen nur Mitarbeiter der Firma dabei gewesen sein (sonst „Mit Gästen“ wählen).")
+            anlass_hinweis = "Worum ging es? Beschreibe den dienstlichen Anlass konkret."
+        else:
+            tn_hinweis = ("Du bist schon eingetragen. Trage jeden Gast mit Vor- und Nachnamen und Firma ein "
+                          "(auch die Kollegen, die dabei waren).")
+            anlass_hinweis = "Worum ging es und mit wem? „Geschäftsessen“ allein genügt nicht."
+        anlass_tn_html = f"""
+        <h3 style="font-size:14px;margin:18px 0 4px 0">2. Anlass</h3>
+        <p style="font-size:12px;color:var(--muted);margin:0 0 6px 0">{anlass_hinweis}</p>
+        <input type="text" name="anlass" list="bw_anlaesse" value="{_bw_e(d.get("anlass"))}" maxlength="300"
+               style="width:100%" placeholder="z. B. Projektbesprechung Anlage 3 mit Firma Muster" autocomplete="off">
+        <datalist id="bw_anlaesse">
+          <option value="Projektbesprechung mit Firma ">
+          <option value="Vertragsverhandlung mit Firma ">
+          <option value="Technische Abstimmung mit Lieferant ">
+          <option value="Teambesprechung Projekt ">
+        </datalist>
+
+        <h3 style="font-size:14px;margin:18px 0 4px 0">3. Teilnehmer</h3>
+        <p style="font-size:12px;color:var(--muted);margin:0 0 8px 0">{tn_hinweis}</p>
+        <div id="bw_tn">{tn_html}</div>
+        <button type="button" id="bw_tn_add" class="btn btn-secondary btn-sm">+ Teilnehmer</button>"""
     # Tag/Ort/Betrag kommen aus dem Originalbeleg und bleiben eingeklappt; nur bei Fehlern offen
     daten_offen = any(("Datum" in f or "Ort" in f or "Betrag" in f) for f in fehler)
     daten_offen_attr = " open" if daten_offen else ""
@@ -11960,11 +12049,13 @@ def _bw_form_seite(token: str, info: dict, d: dict, fehler: list, bid: int | Non
 
     betrag_wert = "" if d.get("betrag") is None else f'{float(d["betrag"]):.2f}'.replace(".", ",")
     teil_wert = "" if d.get("teilbetrag") is None else f'{float(d["teilbetrag"]):.2f}'.replace(".", ",")
-    titel = "Bewirtungsbeleg bearbeiten" if bid else "Neuer Bewirtungsbeleg"
+    _bn = "Bewirtungsbeleg" if art == "gaeste" else "Zusatzbeleg Verpflegung"
+    titel = f"{_bn} bearbeiten" if bid else f"Neuer {_bn}"
     version_hinweis = (f' <span style="font-size:12px;color:var(--muted)">(Korrektur, Version {d["version"]})</span>'
                        if d.get("version", 1) > 1 else "")
     nummer_txt = f' {_bw_e(d["nummer"])}' if d.get("nummer") else ""
-    bid_feld = f'<input type="hidden" name="bid" value="{bid}">' if bid else ""
+    bid_feld = (f'<input type="hidden" name="bid" value="{bid}">' if bid else "") + \
+               f'<input type="hidden" name="art" value="{art}">'
     loeschen = ""
     if bid:
         loeschen = (f'<form method="post" action="/portal/{token}/bewirtung/{bid}/loeschen" '
@@ -11978,7 +12069,7 @@ def _bw_form_seite(token: str, info: dict, d: dict, fehler: list, bid: int | Non
       <p style="font-size:13px;color:var(--muted);margin:0 0 14px 0">
         Reise <b>{_bw_e(info["reise_code"])}</b> – {_bw_e(info["titel"])}</p>
       {fehler_html}{warn_html}
-      <form method="post" action="/portal/{token}/bewirtung/speichern" enctype="multipart/form-data" id="bwform">
+      <form method="post" action="/portal/{token}/bewirtung/speichern" enctype="multipart/form-data" id="bwform" data-art="{art}">
         {bid_feld}
         <h3 style="font-size:14px;margin:0 0 4px 0">1. Originalbeleg der Bewirtung</h3>
         <p style="font-size:12px;color:var(--muted);margin:0 0 6px 0">Jede Bewirtung braucht einen Originalbeleg
@@ -12022,22 +12113,7 @@ def _bw_form_seite(token: str, info: dict, d: dict, fehler: list, bid: int | Non
         <p style="font-size:12px;color:var(--muted);margin:6px 0 0 0">Bei Rechnungen ab 250 € muss auf der Rechnung der Name
           des Bewirtenden (unsere Firma) stehen. Bitte vor dem Bezahlen prüfen lassen.</p>
 
-        <h3 style="font-size:14px;margin:18px 0 8px 0">2. Anlass der Bewirtung</h3>
-        <input type="text" name="anlass" list="bw_anlaesse" value="{_bw_e(d.get("anlass"))}" maxlength="300"
-               style="width:100%" placeholder="z. B. Projektbesprechung mit Firma Muster" autocomplete="off">
-        <datalist id="bw_anlaesse">
-          <option value="Projektbesprechung mit Kunde">
-          <option value="Vertragsverhandlung mit Kunde">
-          <option value="Kundenpflege / Geschäftsessen">
-          <option value="Besprechung mit Lieferant">
-          <option value="Teamessen mit Gästen">
-        </datalist>
-
-        <h3 style="font-size:14px;margin:18px 0 4px 0">3. Teilnehmer</h3>
-        <p style="font-size:12px;color:var(--muted);margin:0 0 8px 0">
-          Du bist schon eingetragen. Trage mindestens einen Gast ein, die Firma ist optional.</p>
-        <div id="bw_tn">{tn_html}</div>
-        <button type="button" id="bw_tn_add" class="btn btn-secondary btn-sm">+ Teilnehmer</button>
+        {anlass_tn_html}
 
         <button type="submit" name="aktion" value="weiter" class="btn btn-primary"
                 style="width:100%;margin-top:18px">Weiter zur Bestätigung →</button>
@@ -12067,13 +12143,19 @@ def _bw_form_aus_request(form, info: dict) -> dict:
     except ValueError:
         datum = None
     waehrung = (form.get("waehrung") or "EUR").strip().upper()[:3] or "EUR"
+    art = form.get("art") if form.get("art") in bw.ARTEN else "gaeste"
+    teilnehmer = bw.teilnehmer_aus_formular(form.getlist("tn_name"), form.getlist("tn_firma"))
+    anlass = (form.get("anlass") or "").strip()
+    if art == "ich":                      # eigene Verpflegung: nur der Reisende, fester Text (nicht aus dem Formular)
+        teilnehmer = [{"name": info["klarname"], "firma": ""}]
+        anlass = bw.ANLASS_EIGEN
     return {
-        "reise_code": info["reise_code"], "kuerzel": info["kuerzel"],
+        "reise_code": info["reise_code"], "kuerzel": info["kuerzel"], "art": art,
         "quelle": quelle, "hauptbeleg_id": hb if quelle in ("beleg", "upload") else None,
         "eigenbeleg": False, "eigenbeleg_begruendung": "",
         "datum": datum, "ort": (form.get("ort") or "").strip(),
-        "anlass": (form.get("anlass") or "").strip(),
-        "teilnehmer": bw.teilnehmer_aus_formular(form.getlist("tn_name"), form.getlist("tn_firma")),
+        "anlass": anlass,
+        "teilnehmer": teilnehmer,
         "betrag": bw.zahl_parsen(form.get("betrag")), "trinkgeld": None,
         "waehrung": waehrung,
         "teilbetrag": bw.zahl_parsen(form.get("teilbetrag")),
@@ -12082,8 +12164,281 @@ def _bw_form_aus_request(form, info: dict) -> dict:
     }
 
 
+# ── Zusatzbelege zur Verpflegung (v3.76) ──────────────────────────────────────────────────────────────────
+def _zb_zeit(iso) -> str:
+    """'2026-12-02T09:52:00' (UTC) -> '02.12. 10:52' (Ortszeit)."""
+    if not iso:
+        return "–"
+    t = bw.lokal_text(str(iso)[:19] + "Z")
+    return t[:11] + t[11:16] if t != "–" else "–"
+
+
+def _zb_status_text(b: dict) -> str:
+    st = b["status"]
+    if st == "erledigt":
+        return '<span style="color:#166534">✓ unterschrieben</span>'
+    if st == "entwurf":
+        return '<span style="color:#b45309">begonnen, noch nicht unterschrieben</span>'
+    if st == "entfaellt":
+        return f'<span style="color:var(--muted)">entfällt{(": " + _bw_e(b["grund"])) if b["grund"] else ""}</span>'
+    return '<span style="color:#b91c1c"><b>offen</b></span>'
+
+
+def _portal_zusatz_liste(token: str, info: dict):
+    db = get_db()
+    try:
+        cfg = zb.einstellungen_laden(db)
+        aktiv = zb.ist_aktiv(cfg, info["reise_code"])
+        ue = zb.uebersicht(db, info["reise_code"], cfg) if aktiv else {"belege": []}
+    finally:
+        db.close()
+    meine = [b for b in ue["belege"] if any(r["kuerzel"] == info["kuerzel"] for r in b["reisende"])]
+    zeilen = ""
+    for b in meine:
+        if b["status"] in ("offen", "entwurf"):
+            knopf = (f'<a href="/portal/{token}/zusatz/{b["id"]}" class="btn btn-primary btn-sm" '
+                     f'style="white-space:nowrap">Ausfüllen →</a>')
+        elif b["status"] == "erledigt" and b["bewirtung_id"]:
+            knopf = f'<a href="/portal/{token}/bewirtung/{b["bewirtung_id"]}" class="btn btn-secondary btn-sm">Ansehen</a>'
+        else:
+            knopf = ""
+        zeilen += (f'<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:10px 0;'
+                   f'border-bottom:1px solid var(--border);font-size:13px"><span><b>{_bw_e(b["anbieter"] or "Beleg")}</b><br>'
+                   f'<span style="color:var(--muted);font-size:12px">{bw.datum_de(b["datum"])} · '
+                   f'{_bw_betrag_txt(b["betrag"], b["waehrung"])}</span><br>{_zb_status_text(b)}</span>{knopf}</div>')
+    if not zeilen:
+        zeilen = '<p style="font-size:13px;color:var(--muted)">Aktuell ist nichts auszufüllen.</p>'
+    return HTMLResponse(portal_shell("Zusatzbelege", f"""<div class="card"><div class="card-body">
+      <h1 class="page-title" style="margin:0 0 4px 0">🍽 Zusatzbelege zur Verpflegung</h1>
+      <p style="font-size:13px;color:var(--muted);margin:0 0 10px 0">Reise <b>{_bw_e(info["reise_code"])}</b> – {_bw_e(info["titel"])}.
+        Zu jedem Restaurant- und Verpflegungsbeleg brauchen wir kurz: wer dabei war und warum. Danach unterschreibst du am Bildschirm.</p>
+      {zeilen}
+      <a href="/portal/{token}" class="btn btn-secondary" style="width:100%;display:block;text-align:center;margin-top:12px">← Zurück zur Übersicht</a>
+    </div></div>"""))
+
+
+@app.get("/portal/{token}/zusatz", response_class=HTMLResponse)
+def portal_zusatz_liste(token: str):
+    info = zugang_aus_token(token)
+    if not info:
+        return _bw_ungueltig()
+    return _portal_zusatz_liste(token, info)
+
+
+@app.get("/portal/{token}/zusatz/{beleg_id}", response_class=HTMLResponse)
+def portal_zusatz_beleg(token: str, beleg_id: int):
+    """Zielseite des Links aus der Mail: Wer war dabei? (Gäste / nur Kollegen / nur ich)"""
+    info = zugang_aus_token(token)
+    if not info:
+        return _bw_ungueltig()
+    db = get_db()
+    try:
+        cfg = zb.einstellungen_laden(db)
+        ue = zb.uebersicht(db, info["reise_code"], cfg) if zb.ist_aktiv(cfg, info["reise_code"]) else {"belege": []}
+    finally:
+        db.close()
+    b = next((x for x in ue["belege"] if x["id"] == beleg_id), None)
+    if not b or not any(r["kuerzel"] == info["kuerzel"] for r in b["reisende"]):
+        return HTMLResponse(portal_shell("Zusatzbeleg", '<div class="card"><div class="card-body">'
+            '<p>Zu diesem Beleg ist kein Zusatzbeleg von dir nötig.</p>'
+            f'<a href="/portal/{token}/zusatz" class="btn btn-secondary">← Zurück</a></div></div>'), status_code=404)
+    kopf = (f'<h1 class="page-title" style="margin:0 0 4px 0">🍽 Zusatzbeleg</h1>'
+            f'<p style="font-size:13px;color:var(--muted);margin:0 0 12px 0">Reise <b>{_bw_e(info["reise_code"])}</b> – '
+            f'{_bw_e(info["titel"])}</p>'
+            f'<div style="padding:10px;background:#f1f5f9;border-radius:8px;font-size:13px;margin-bottom:14px">'
+            f'<b>{_bw_e(b["anbieter"] or "Beleg")}</b> · {bw.datum_de(b["datum"])} · '
+            f'{_bw_betrag_txt(b["betrag"], b["waehrung"])} <span style="color:var(--muted)">(Beleg #{b["id"]})</span></div>')
+    if b["status"] == "erledigt":
+        inhalt = ('<div class="alert alert-ok">✓ Dieser Zusatzbeleg ist schon unterschrieben.</div>'
+                  + (f'<a href="/portal/{token}/bewirtung/{b["bewirtung_id"]}" class="btn btn-secondary" '
+                     f'style="width:100%;display:block;text-align:center">Ansehen</a>' if b["bewirtung_id"] else ""))
+    elif b["status"] == "entfaellt":
+        inhalt = '<div class="alert alert-ok">Für diesen Beleg ist kein Zusatzbeleg nötig.</div>'
+    else:
+        fortsetzen = ""
+        if b["status"] == "entwurf" and b["bewirtung_id"]:
+            fortsetzen = (f'<a href="/portal/{token}/bewirtung/{b["bewirtung_id"]}/bearbeiten" class="btn btn-primary" '
+                          f'style="width:100%;display:block;text-align:center;margin-bottom:10px">Begonnenen Entwurf fortsetzen →</a>')
+        def knopf(art, titel, text):
+            return (f'<a href="/portal/{token}/bewirtung/neu?beleg={b["id"]}&art={art}" class="btn btn-secondary" '
+                    f'style="width:100%;display:block;text-align:left;margin-bottom:10px;white-space:normal">'
+                    f'<b>{titel}</b><br><span style="font-size:12px;color:var(--muted)">{text}</span></a>')
+        inhalt = (fortsetzen + '<h3 style="font-size:14px;margin:0 0 8px 0">Wer war dabei?</h3>'
+                  + knopf("gaeste", "Mit Gästen", "Kunden, Lieferanten oder andere Personen von außerhalb (mit oder ohne Kollegen)")
+                  + knopf("kollegen", "Nur Kollegen", "Nur Mitarbeiter unserer Firma, keine Externen")
+                  + knopf("ich", "Nur ich", "Ich habe allein gegessen"))
+    return HTMLResponse(portal_shell("Zusatzbeleg", f"""<div class="card"><div class="card-body">{kopf}{inhalt}
+      <a href="/portal/{token}/zusatz" class="btn btn-secondary" style="width:100%;display:block;text-align:center;margin-top:6px">← Alle offenen Belege</a>
+    </div></div>"""))
+
+
+def _zusatz_karte_fuer_reise(rcode: str, ok_text: str = "") -> str:
+    """Karte auf der Reise-Seite (Organisator): Stand der Zusatzbelege, Knöpfe „Jetzt senden“ und „Entfällt“."""
+    try:
+        db = get_db()
+        try:
+            cfg = zb.einstellungen_laden(db)
+            if not zb.ist_aktiv(cfg, rcode):
+                return ""
+            ue = zb.uebersicht(db, rcode, cfg)
+        finally:
+            db.close()
+    except Exception:
+        return ""
+    echt = zb.echtbetrieb(cfg)
+    modus = ('<span style="margin-left:8px;font-size:11px;background:#dcfce7;color:#166534;padding:2px 8px;border-radius:10px">Echtbetrieb</span>' if echt else
+             '<span style="margin-left:8px;font-size:11px;background:#fef3c7;color:#92400e;padding:2px 8px;border-radius:10px">'
+             'Testbetrieb: Mails gehen an die Test-Adresse</span>')
+    zeilen = ""
+    for b in ue["belege"]:
+        if b["gesendet_am"]:
+            mail = f'gesendet {_zb_zeit(b["gesendet_am"])}' + (f' · {b["anzahl"]} Erinnerung{"en" if b["anzahl"] != 1 else ""}' if b["anzahl"] else "")
+        elif b["status"] in ("offen", "entwurf"):
+            mail = "wird gesendet" if b["geprueft"] else '<span style="color:var(--muted)">wartet auf Beleg-Prüfung</span>'
+        else:
+            mail = "–"
+        if b["status"] in ("offen", "entwurf"):
+            aktion = (f'<form method="post" action="/reise/{rcode}/zusatzbeleg/{b["id"]}/entfaellt" '
+                      f'style="display:flex;gap:4px"><input type="text" name="grund" placeholder="Grund (z. B. kein Restaurant)" '
+                      f'maxlength="200" required style="font-size:12px;width:200px">'
+                      f'<button class="btn btn-secondary btn-sm" type="submit">Entfällt</button></form>')
+        elif b["status"] == "entfaellt":
+            aktion = (f'<form method="post" action="/reise/{rcode}/zusatzbeleg/{b["id"]}/entfaellt">'
+                      f'<input type="hidden" name="rueckgaengig" value="1">'
+                      f'<button class="btn btn-secondary btn-sm" type="submit">Wieder fordern</button></form>')
+        elif b["bewirtung_id"]:
+            aktion = f'<a href="/bewirtung/{b["bewirtung_id"]}" class="btn btn-secondary btn-sm">Ansehen</a>'
+        else:
+            aktion = ""
+        namen = ", ".join(_bw_e(r["klarname"]) for r in b["reisende"]) or "–"
+        zeilen += (f'<tr><td><a href="/beleg/{b["id"]}">#{b["id"]}</a></td><td>{_bw_e(b["anbieter"] or "–")}</td>'
+                   f'<td>{bw.datum_de(b["datum"])}</td><td style="text-align:right">{_bw_betrag_txt(b["betrag"], b["waehrung"])}</td>'
+                   f'<td style="font-size:12px">{namen}</td><td style="font-size:12px">{_zb_status_text(b)}</td>'
+                   f'<td style="font-size:12px">{mail}</td><td>{aktion}</td></tr>')
+    if not zeilen:
+        zeilen = '<tr><td colspan="8"><div class="empty-state">Keine Verpflegungs- oder Restaurantbelege bei dieser Reise.</div></td></tr>'
+    offen = len(ue["offen"])
+    banner = (f'<div class="alert alert-warn" style="margin:0 0 10px 0">{_bw_e(zb.sperrtext(ue["offen"]))} '
+              f'Die Übergabe an Habel ist gesperrt, bis alle unterschrieben oder auf „Entfällt“ gesetzt sind.</div>' if offen else
+              '<div class="alert alert-ok" style="margin:0 0 10px 0">Alle Zusatzbelege liegen vor.</div>')
+    ok_html = f'<div class="alert alert-ok" style="margin:0 0 10px 0">{_bw_e(ok_text)}</div>' if ok_text else ""
+    senden = (f'<form method="post" action="/reise/{rcode}/zusatzbeleg/senden" style="margin-top:10px">'
+              f'<button class="btn btn-primary" type="submit">✉ Jetzt senden / erinnern</button> '
+              f'<span style="font-size:12px;color:var(--muted)">Sonst läuft das automatisch: neue Mails nach der Beleg-Prüfung, '
+              f'Erinnerung nach {zb.ERINNERUNG_NACH_TAGEN} Tagen (höchstens {zb.MAX_ERINNERUNGEN}).</span></form>') if offen else ""
+    return f"""<div class="card" id="zusatzbeleg" style="margin-bottom:16px">
+      <div class="card-header"><span class="card-title">🍽 Zusatzbelege Verpflegung{modus}</span>
+        <a href="/einstellungen/zusatzbeleg" style="font-size:12px">Einstellungen</a></div>
+      <div class="card-body">{ok_html}{banner}
+        <div class="table-wrap"><table><thead><tr><th>Beleg</th><th>Anbieter</th><th>Datum</th><th style="text-align:right">Betrag</th>
+          <th>Reisende(r)</th><th>Zusatzbeleg</th><th>Mail</th><th></th></tr></thead><tbody>{zeilen}</tbody></table></div>
+        {senden}
+      </div></div>"""
+
+
+@app.post("/reise/{code}/zusatzbeleg/senden", response_class=HTMLResponse)
+def reise_zusatzbeleg_senden(code: str, request: Request):
+    if not ist_organisator(request):
+        return HTMLResponse(shell("Kein Zugriff", '<div class="alert alert-err">Nur Organisatoren.</div>'), status_code=403)
+    rcode = code.upper()
+    erg = zb.lauf(rcode, sofort=True)
+    zeilen = "".join(f"<li>an {_bw_e(m['an'])}: Belege {', '.join('#%s' % i for i in m['belege'])}</li>" for m in erg["mails"])
+    fehler = "".join(f"<li>{_bw_e(f)}</li>" for f in erg["fehler"])
+    inhalt = (f'<h1 class="page-title">✉ Zusatzbelege {_bw_e(rcode)}</h1>'
+              + (f'<div class="alert alert-ok"><b>{erg["gesendet"]} Mail{"s" if erg["gesendet"] != 1 else ""} gesendet.</b>'
+                 f'<ul style="margin:6px 0 0 18px">{zeilen}</ul></div>' if erg["gesendet"] else
+                 '<div class="alert alert-warn">Es wurde keine Mail gesendet (nichts offen oder Funktion für diese Reise nicht aktiv).</div>')
+              + (f'<div class="alert alert-err"><b>Fehler:</b><ul style="margin:6px 0 0 18px">{fehler}</ul></div>' if fehler else "")
+              + f'<a href="/reise/{_bw_e(rcode)}#zusatzbeleg" class="btn btn-primary">← Zurück zur Reise</a>')
+    return HTMLResponse(shell("Zusatzbelege senden", inhalt, "reisen"), status_code=502 if erg["fehler"] and not erg["gesendet"] else 200)
+
+
+@app.post("/reise/{code}/zusatzbeleg/{bid}/entfaellt")
+async def reise_zusatzbeleg_entfaellt(code: str, bid: int, request: Request):
+    if not ist_organisator(request):
+        return HTMLResponse(shell("Kein Zugriff", '<div class="alert alert-err">Nur Organisatoren.</div>'), status_code=403)
+    rcode = code.upper()
+    form = await request.form()
+    rueck = bool(form.get("rueckgaengig"))
+    grund = (form.get("grund") or "").strip()
+    if not rueck and not grund:
+        return HTMLResponse(shell("Grund fehlt", '<div class="alert alert-err">Bitte einen Grund angeben, warum kein Zusatzbeleg nötig ist.</div>'
+                                  f'<a href="/reise/{_bw_e(rcode)}#zusatzbeleg" class="btn btn-secondary">Zurück</a>'), status_code=400)
+    db = get_db()
+    try:
+        cur = db.cursor()
+        cur.execute(f"SELECT reise_code FROM belege WHERE id={ph()}", (bid,))
+        r = cur.fetchone(); cur.close()
+        if not r or (r[0] if isinstance(r, tuple) else r["reise_code"]) != rcode:
+            return HTMLResponse(shell("Fehler", '<div class="alert alert-err">Beleg gehört nicht zu dieser Reise.</div>'), status_code=404)
+        zb.entfaellt_setzen(db, bid, rcode, grund, request.session.get("kuerzel") or "?", entfaellt=not rueck)
+        db.commit()
+    finally:
+        db.close()
+    return RedirectResponse(f"/reise/{rcode}#zusatzbeleg", status_code=303)
+
+
+def _zusatz_einstellungen_seite(cfg: dict, ok: bool = False, fehler: list | None = None, test_adresse: str = "") -> str:
+    fehler_html = ('<div class="alert alert-err" style="margin-bottom:14px"><b>Bitte prüfen:</b><ul style="margin:6px 0 0 18px">'
+                   + "".join(f"<li>{_bw_e(f)}</li>" for f in fehler) + "</ul></div>") if fehler else ""
+    ok_html = '<div class="alert alert-ok" style="margin-bottom:14px">Gespeichert.</div>' if ok else ""
+    echt = cfg.get(zb.S_ECHT) == "1"
+    inhalt = f"""<h1 class="page-title">🍽 Zusatzbelege Verpflegung</h1>
+    {ok_html}{fehler_html}
+    <div class="card"><div class="card-body">
+      <p style="font-size:13px;margin:0 0 14px 0">Zu jedem Restaurant- und Verpflegungsbeleg bekommt der Reisende eine Mail mit Link:
+        wer dabei war, warum, Unterschrift am Bildschirm. Fehlt einer, ist die Übergabe an Habel gesperrt.</p>
+      <form method="post" action="/einstellungen/zusatzbeleg/speichern">
+        <div class="form-group"><label>Gilt für diese Reisen</label>
+          <input type="text" name="{zb.S_REISEN}" value="{_bw_e(cfg.get(zb.S_REISEN, ""))}" style="max-width:360px"
+                 placeholder="26-030">
+          <div class="form-hint">Reisecodes mit Komma getrennt (z. B. 26-030, 26-031). Alle Reisen: * (Stern). Leer = aus.</div></div>
+        <div class="form-group"><label>Betrieb</label>
+          <label class="bw-opt"><input type="radio" name="{zb.S_ECHT}" value="0"{"" if echt else " checked"}>
+            Testbetrieb: alle Mails gehen an die Test-Adresse (nicht an die Reisenden)</label>
+          <label class="bw-opt"><input type="radio" name="{zb.S_ECHT}" value="1"{" checked" if echt else ""}>
+            Echtbetrieb: Mails gehen an die Reisenden</label></div>
+        <div class="form-group"><label>Test-Adresse</label>
+          <input type="email" name="{zb.S_TESTMAIL}" value="{_bw_e(cfg.get(zb.S_TESTMAIL, ""))}" style="max-width:360px"
+                 placeholder="{_bw_e(test_adresse or "E-Mail-Adresse")}">
+          <div class="form-hint">Leer = die Adresse von Ralf Dießlin aus der Mitarbeiterliste{(" (gefunden: " + _bw_e(test_adresse) + ")") if test_adresse else " (nicht gefunden – bitte hier eintragen)"}.</div></div>
+        <div class="form-group"><label>Firmenname auf dem Zusatzbeleg</label>
+          <input type="text" name="{zb.S_FIRMA}" value="{_bw_e(cfg.get(zb.S_FIRMA, ""))}" style="max-width:360px" maxlength="120"
+                 placeholder="vollständiger Firmenname">
+          <div class="form-hint">Erscheint im PDF als „Firma des Bewirtenden“. Leer = Zeile entfällt.</div></div>
+        <button class="btn btn-primary" type="submit">Speichern</button>
+        <a href="/einstellungen" class="btn btn-secondary">Zurück</a>
+      </form></div></div>"""
+    return shell("Zusatzbelege", f"{_BW_CSS}{inhalt}", "einstellungen")
+
+
+@app.get("/einstellungen/zusatzbeleg", response_class=HTMLResponse)
+def zusatzbeleg_einstellungen(request: Request, ok: str = ""):
+    if not ist_organisator(request):
+        return HTMLResponse(shell("Kein Zugriff", '<div class="alert alert-err">Nur Organisatoren.</div>'), status_code=403)
+    db = get_db()
+    try:
+        cfg = zb.einstellungen_laden(db)
+        test_adresse = zb.test_empfaenger(db, cfg)
+    finally:
+        db.close()
+    return HTMLResponse(_zusatz_einstellungen_seite(cfg, ok=bool(ok), test_adresse=test_adresse))
+
+
+@app.post("/einstellungen/zusatzbeleg/speichern", response_class=HTMLResponse)
+async def zusatzbeleg_einstellungen_speichern(request: Request):
+    if not ist_organisator(request):
+        return HTMLResponse(shell("Kein Zugriff", '<div class="alert alert-err">Nur Organisatoren.</div>'), status_code=403)
+    form = await request.form()
+    werte, fehler = zb.einstellungen_pruefen(form)
+    if fehler:
+        return HTMLResponse(_zusatz_einstellungen_seite(werte, fehler=fehler), status_code=400)
+    zb.einstellungen_speichern(werte)
+    return RedirectResponse("/einstellungen/zusatzbeleg?ok=1", status_code=303)
+
+
 @app.get("/portal/{token}/bewirtung/neu", response_class=HTMLResponse)
-def portal_bewirtung_neu(token: str, beleg: int = 0):
+def portal_bewirtung_neu(token: str, beleg: int = 0, art: str = "gaeste"):
     info = zugang_aus_token(token)
     if not info:
         return _bw_ungueltig()
@@ -12092,7 +12447,10 @@ def portal_bewirtung_neu(token: str, beleg: int = 0):
         belege = bw.belege_zur_auswahl(db, info["reise_code"], info["klarname"], None, beleg or None)
     finally:
         db.close()
-    d = {"hauptbeleg_id": beleg or None, "teilnehmer": [], "waehrung": "EUR", "version": 1}
+    art = art if art in bw.ARTEN else "gaeste"
+    d = {"hauptbeleg_id": beleg or None, "teilnehmer": [], "waehrung": "EUR", "version": 1, "art": art}
+    if art == "ich":
+        d.update({"teilnehmer": [{"name": info["klarname"], "firma": ""}], "anlass": bw.ANLASS_EIGEN})
     for b in belege:
         if b["id"] == beleg:
             d.update({"datum": b["datum"], "ort": b["anbieter"] or "", "betrag": b["betrag"],
@@ -12263,6 +12621,7 @@ def _bw_detail_html(d: dict, klarname: str, haupt: dict | None, integritaet: boo
     return f"""{_BW_CSS}
       <dl class="bw-dl">
         <dt>Nummer</dt><dd><b>{_bw_e(d["nummer"])}</b> · Version {d["version"]} {_bw_status_badge(d)}</dd>
+        <dt>Art</dt><dd>{_bw_e(bw.ARTEN.get(d.get("art"), bw.ARTEN["gaeste"]))}</dd>
         <dt>Bewirtender</dt><dd>{_bw_e(klarname)}</dd>
         <dt>Reise</dt><dd>{_bw_e(d["reise_code"])}</dd>
         <dt>Tag</dt><dd>{bw.datum_de(d["datum"])}</dd>
@@ -12310,14 +12669,14 @@ def _bw_bestaetigen_seite(token: str, info: dict, d: dict, haupt: dict | None, f
       <form method="post" action="/portal/{token}/bewirtung/{d["id"]}/bestaetigen" id="bw_best_form">
         <h3 style="font-size:14px;margin:18px 0 8px 0">Bestätigung</h3>
         <label class="bw-opt"><input type="checkbox" name="haken" value="1">
-          Ich bestätige, dass die Angaben vollständig und richtig sind und die Bewirtung
-          geschäftlich veranlasst war.</label>
+          {_bw_e(bw.bestaetigungstext(d.get("art")))}</label>
         <div class="form-group" style="margin-top:8px"><label style="font-size:12px">
           Vollständiger Name als Bestätigung <span class="required">*</span></label>
           <input type="text" name="name_eingabe" value="{_bw_e(name_wert or info["klarname"])}" autocomplete="off"
                  placeholder="{_bw_e(info["klarname"])}"></div>
-        <div class="form-group"><label style="font-size:12px">Unterschrift (optional, mit Finger oder Maus)</label>
-          <canvas id="bw_sig" class="bw-sig" width="600" height="200"></canvas>
+        <div class="form-group"><label style="font-size:12px">Unterschrift (Pflicht, mit Finger oder Maus im Feld zeichnen) <span class="required">*</span></label>
+          <canvas id="bw_sig" class="bw-sig" width="600" height="200" data-pflicht="1"></canvas>
+          <div id="bw_sig_fehler" class="alert alert-err" style="display:none;margin:6px 0">Bitte im Feld unterschreiben.</div>
           <button type="button" id="bw_sig_clear" class="btn btn-secondary btn-sm"
                   style="margin:6px 0 4px 0;width:auto">Unterschrift löschen</button>
           <input type="hidden" name="signatur" id="bw_sig_data"></div>
@@ -12329,7 +12688,7 @@ def _bw_bestaetigen_seite(token: str, info: dict, d: dict, haupt: dict | None, f
            style="width:100%;display:block;text-align:center;margin-top:8px">← Angaben ändern</a>
       </form>{_BW_SIG_JS}"""
     return f"""<div class="card"><div class="card-body">
-      <h1 class="page-title" style="margin:0 0 12px 0">🍽 Bewirtungsbeleg prüfen und bestätigen</h1>
+      <h1 class="page-title" style="margin:0 0 12px 0">🍽 {"Bewirtungsbeleg" if d.get("art", "gaeste") == "gaeste" else "Zusatzbeleg Verpflegung"} prüfen und unterschreiben</h1>
       {fehler_html}{_bw_hinweise(d)}
       {_bw_detail_html(d, info["klarname"], haupt, None, "", False)}
       {form_html}
@@ -14460,6 +14819,8 @@ def einstellungen_uebersicht(request: Request):
          "/einstellungen/kreditkarten/ausland"),
         ("⏱", "Zuschläge", "Zuschläge für Reisezeit, Arbeitszeit, Nacht, Samstag, Sonntag und Feiertage sowie Beginn von Nacht und Tag "
          "einstellen.", "/einstellungen/zuschlaege"),
+        ("🍽", "Zusatzbelege Verpflegung", "Unterschriebener Zusatzbeleg (Anwesende, Anlass) zu jedem Restaurantbeleg: "
+         "für welche Reisen, Testbetrieb oder Echtbetrieb, Test-Adresse.", "/einstellungen/zusatzbeleg"),
         ("📎", "Reise-PDFs", "PDF-Dokumente, die in jede Reisemappe gehören (z. B. Kopie der Krankenversicherung) – "
          "für alle Mitarbeiter oder nur für einen.", "/einstellungen/reise-pdfs"),
         ("🔧", "Mail-Diagnose", "Prüft den Mail-Postausgang Schritt für Schritt (es wird keine Mail gesendet).",
