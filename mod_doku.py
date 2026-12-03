@@ -22,7 +22,7 @@ import re
 from html import escape as _esc
 
 # Für diese App-Version wurde das Handbuch zuletzt inhaltlich geprüft.
-DOKU_GEPRUEFT_FUER = "3.79"
+DOKU_GEPRUEFT_FUER = "3.80"
 
 TEILE = {
     "A": "Teil A – Anleitung für Reisende",
@@ -825,7 +825,7 @@ KAPITEL = [
             "**Rückreisetag:** Hier zählt der letzte Tätigkeitsort vor der Heimreise (Abflugort der ersten Etappe des Tages), nicht der Ankunftsort. "
             "Bei eintägigen Reisen das zuletzt besuchte ausländische Land. Wie die App entschieden hat, zeigt die Diagnose-Seite `/reise/<Code>/vma-debug` (ohne Knopf, nur noch per Adresse erreichbar).",
             "**Städte mit eigenem Sondersatz** (z. B. Los Angeles, New York, Neu Delhi, Mumbai) werden berücksichtigt. Die Stadt kommt aus Flug-Ziel, Hotel-Adresse oder Hotel-Ort; englische und andere Schreibweisen gelten (New Delhi = Neu Delhi, Kolkata = Kalkutta). Der Tag zeigt dann z. B. „Indien – Neu Delhi“. Voraussetzung: Die Stadt steht unter **VMA-Sätze** in der Liste (sonst dort **Import** klicken).",
-            "**Stadt wird nicht erkannt:** Auf der Reise-Seite **🌍 + Land** wählen, Land und **Ort** (z. B. Indien, Neu Delhi) mit Von/Bis eintragen. Der Satz der Stadt gilt dann an den Tagen mit diesem Land. Alternativ am Tag den Satz manuell überschreiben.",
+            "**Stadt wird nicht erkannt:** Auf der Reise-Seite **🌍 + Land** wählen, Land und **Ort** (z. B. Indien, Neu Delhi) mit Von/Bis eintragen. Der Satz der Stadt gilt dann an den Tagen mit diesem Land. Alternativ am Tag Land oder Satz manuell ändern.",
             "An- und Abreisetage erhalten je nach Fall den **halben Satz** (Markierung „½ Satz“).",
         ]),
         ("h3", "Mahlzeiten-Abzüge"),
@@ -833,7 +833,7 @@ KAPITEL = [
               "Die Reisenden tragen die Haken im Portal ein; Organisatoren können sie hier ändern."),
         ("h3", "Von Hand eingreifen"),
         ("ul", [
-            "**Satz manuell überschreiben** (aufklappbar am Tag): voller und halber Satz in EUR, wenn die Automatik daneben liegt. Der Tag ist dann als „manuell“ markiert.",
+            "**Land oder Satz manuell ändern** (aufklappbar am Tag): Land wählen, wenn die Automatik das falsche Land erkannt hat; es gilt dann der Länder-Satz des gewählten Landes. Für einen eigenen Satz (z. B. für eine Stadt) **voller und halber Satz** in EUR eintragen (beide ausfüllen). Der Tag ist danach als „manuell“ markiert, der Satz bleibt auch beim Anhaken von Frühstück, Mittag oder Abend erhalten. Hat das gewählte Land noch keinen Satz, erscheint ein Hinweis (Platzhalter 28/14 EUR): dann den Satz selbst eintragen oder unter **VMA-Sätze** importieren.",
             "**↺ Auto** am Tag: nimmt die manuelle Markierung zurück; Land und Sätze werden wieder automatisch ermittelt.",
             "**🔄 VMA neu berechnen** (Reise-Seite): rechnet die Tage der Reise neu. Normalerweise nicht nötig, weil die App automatisch rechnet. Tage mit „manuell“ bleiben unverändert (dort zuerst ↺ Auto).",
         ]),

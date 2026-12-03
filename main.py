@@ -131,6 +131,10 @@ mod_doku.SESSION_QUELLE = SESSION_SECRET_HERKUNFT      # für die Prüfung der E
 # "zeit" = Datum und Uhrzeit der Auslieferung (Ortszeit), "aenderungen" = 2-3 kurze Zeilen
 # zur Vorgängerversion. APP_VERSION wird automatisch aus dem obersten Eintrag gelesen.
 VERSIONEN = [
+    {"version": "3.80", "zeit": "2026-12-03 14:45", "aenderungen": [
+        "VMA-Tag: Im Aufklapper „Land oder Satz manuell ändern“ lässt sich jetzt auch das Land des Tages wählen (z. B. wenn die Automatik das falsche Land erkannt hat). Es gilt der Länder-Satz des gewählten Landes; ein eigener Satz (z. B. für eine Stadt) kann zusätzlich eingetragen werden. Hat ein Land noch keinen Satz, zeigt der Tag einen Hinweis.",
+        "Ein von Hand gesetzter Satz bleibt jetzt auch erhalten, wenn danach Frühstück, Mittag oder Abend angehakt wird (vorher rechnete die Automatik den Satz neu).",
+    ]},
     {"version": "3.79", "zeit": "2026-12-03 11:20", "aenderungen": [
         "Abschluss (Seite und PDF): Bewirtungs-Zusatzbelege stehen nicht mehr in der Kostenliste, sondern unter eigener Überschrift „Zusatzbelege Bewirtung (n)“ mit Verweis auf den Originalbeleg. Sie haben keinen Betrag und brauchen keinen Kurs, der Hinweis „Kurs fehlt“ entfällt. In der Zeile des Originalbelegs steht „🍽 Zusatzbeleg … ✓“. Die Zusatzbelege bleiben als Anlagen im Abschluss-PDF und in der Habel-Übergabe enthalten.",
     ]},
@@ -3866,16 +3870,33 @@ async def vma_tag_speichern(code: str, vid: int, request: Request):
     voll_manuell = (form.get("voll_manuell") or "").strip()
     halb_manuell = (form.get("halb_manuell") or "").strip()
 
+    if not (len(lcode) == 2 and lcode.isalpha()):
+        return JSONResponse({"fehler": "Ungültiger Ländercode"}, status_code=400)
+
     try:
         P = ph()
         db = get_db(); cur = db.cursor()
         rcode = code.upper()
 
+        # Bisheriger Stand des Tages: daran sieht man, ob das Land bewusst geändert wurde
+        cur.execute(f"SELECT reise_code, datum, land_code, land_name FROM vma_tage WHERE id={P}", (vid,))
+        r = cur.fetchone()
+        if not r:
+            cur.close(); db.close()
+            return JSONResponse({"fehler": "Tag nicht gefunden"}, status_code=404)
+        g = lambda k,i: r[k] if hasattr(r,'keys') else r[i]
+        alt_lcode = (g("land_code",2) or "").strip().upper()
+        alt_lname = g("land_name",3) or ""
+        land_geaendert = (lcode != alt_lcode)
+        satz_hinweis_neu = None
+        klarname = lambda c: VMA_SAETZE.get(c, {}).get("name") or mod_laender.land_name(c) or c
+
         if voll_manuell and halb_manuell:
             # Expliziter manueller Satz -> hat immer Vorrang, keine weitere
-            # Automatik-Erkennung nötig.
+            # Automatik-Erkennung nötig. Bleibt das Land gleich, bleibt auch
+            # der bisherige Name (z.B. "Indien – Neu Delhi") erhalten.
             voll = float(voll_manuell); halb = float(halb_manuell)
-            lname = VMA_SAETZE.get(lcode, {}).get("name", lcode)
+            lname = alt_lname if (not land_geaendert and alt_lname) else klarname(lcode)
         else:
             # WICHTIG (allgemeingültig): Die vollständige Tages-Erkennung
             # (land_fuer_tag) erneut durchlaufen, statt nur den nackten
@@ -3886,10 +3907,7 @@ async def vma_tag_speichern(code: str, vid: int, request: Request):
             # tatsächlich auf ein ANDERES Land als das automatisch erkannte
             # ändert, gilt das als bewusste Übersteuerung -> dann schlichter
             # Länder-Satz ohne Stadt-Rätselraten.
-            cur.execute(f"SELECT reise_code, datum FROM vma_tage WHERE id={P}", (vid,))
-            r = cur.fetchone()
-            g = lambda k,i: r[k] if hasattr(r,'keys') else r[i]
-            tag_datum = _datum_parsen(g("datum",1)) if r else None
+            tag_datum = _datum_parsen(g("datum",1))
             auto_override = None
             auto_lcode = None
             if tag_datum:
@@ -3905,15 +3923,17 @@ async def vma_tag_speichern(code: str, vid: int, request: Request):
             if lcode == auto_lcode and auto_override:
                 voll = auto_override["voll"]; halb = auto_override["halb"]
                 ort_txt = auto_override.get("ort")
-                lname = (f'{VMA_SAETZE.get(lcode, {}).get("name", lcode)} – {ort_txt}'
-                         if ort_txt else VMA_SAETZE.get(lcode, {}).get("name", lcode))
+                lname = (f'{klarname(lcode)} – {ort_txt}' if ort_txt else klarname(lcode))
             else:
                 # WICHTIG: Immer zuerst die importierte Liste (offizielle
                 # BMF-Quelle) fragen, genau wie bei der Automatik – die
                 # statische VMA_SAETZE im Code ist nur ein Rückfall.
                 info = vma_fuer_land_erweitert(cur, lcode, ort=None)
                 voll = info["voll"]; halb = info["halb"]
-                lname = VMA_SAETZE.get(lcode, {}).get("name", lcode)
+                lname = klarname(lcode)
+                if land_geaendert and str(info.get("quelle", "")).startswith("code") and lcode not in VMA_SAETZE:
+                    satz_hinweis_neu = (f"Für {lname} ist noch kein Satz hinterlegt – {voll:.2f}/{halb:.2f} EUR sind nur "
+                                        f"ein Platzhalter. Bitte den Satz unten manuell eintragen oder die VMA-Sätze importieren.")
 
         brutto, netto = vma_berechnen(voll, halb, ist_halb, frueh, mittag, abend)
         cur.execute(f"""UPDATE vma_tage SET
@@ -3923,6 +3943,8 @@ async def vma_tag_speichern(code: str, vid: int, request: Request):
             WHERE id={P}""",
             (lcode, lname, voll, halb, ist_halb, frueh, mittag, abend,
              brutto, netto, notiz or None, vid))
+        if land_geaendert:      # alter Hinweis („Satz geändert“) passt nicht mehr zum neuen Land
+            cur.execute(f"UPDATE vma_tage SET satz_hinweis={P} WHERE id={P}", (satz_hinweis_neu, vid))
         cur.execute(f"SELECT datum FROM vma_tage WHERE id={P}", (vid,))
         rd = cur.fetchone()
         tag_portal = (rd["datum"] if hasattr(rd, "keys") else rd[0]) if rd else None
@@ -9691,6 +9713,13 @@ def reise_detail(code: str, request: Request):
             trennung = float(get(vt,"trennungspauschale",11) or 0)
             tatsaechliche_zeit = get(vt,"tatsaechliche_uhrzeit",13) or ""
             quelle_t = get(vt,"quelle",14) or ""
+            satz_voll_t = get(vt,"vma_satz_voll",9)
+            satz_halb_t = get(vt,"vma_satz_halb",10)
+            # Bei „manuell“ den gespeicherten Satz mitschicken, damit ein Häkchen bei Frühstück/Mittag/Abend
+            # den von Hand gesetzten Satz nicht wieder durch die Automatik ersetzt
+            satz_fest_html = (f'<input type="hidden" name="voll_manuell" value="{float(satz_voll_t):.2f}">'
+                              f'<input type="hidden" name="halb_manuell" value="{float(satz_halb_t):.2f}">'
+                              if quelle_t == "manuell" and satz_voll_t is not None and satz_halb_t is not None else "")
             vma_tage_summe += netto
             trennung_summe += trennung
 
@@ -9731,7 +9760,8 @@ def reise_detail(code: str, request: Request):
             if quelle_t == "Standard":
                 standard_tage.append(vd)
                 kein_land_html = ('<div style="font-size:11px;color:#b45309;margin-top:2px">ⓘ Land nicht erkannt '
-                                  '(kein Flug, Hotel oder Land-Eintrag für diesen Tag) – es gilt Deutschland</div>')
+                                  '(kein Flug, Hotel oder Land-Eintrag für diesen Tag) – es gilt Deutschland. '
+                                  'Land bei Bedarf unten unter „Land oder Satz manuell ändern“ wählen.</div>')
 
             reset_html = ""
             if quelle_t == "manuell":
@@ -9778,21 +9808,23 @@ def reise_detail(code: str, request: Request):
                 <form method="post" action="/reise/{rcode}/vma/{vid}/speichern" style="margin-top:8px;display:inline-block">
                   <input type="hidden" name="land_code" value="{lcode_t}">
                   <input type="hidden" name="ist_halber_satz" value="{'1' if ist_halb else ''}">
+                  {satz_fest_html}
                   {cb(rcode, vid, "fruehstueck", frueh, "Frühstück", 20)}
                   {cb(rcode, vid, "mittagessen", mittag, "Mittag", 40)}
                   {cb(rcode, vid, "abendessen", abend, "Abend", 40)}
                 </form>
-                <details style="margin-top:6px;font-size:11px">
-                  <summary style="cursor:pointer;color:#94a3b8">Satz manuell überschreiben (falls die Automatik hier mal daneben liegt)</summary>
+                <details style="margin-top:6px;font-size:11px" ontoggle="landFuellen(this)">
+                  <summary style="cursor:pointer;color:#94a3b8">Land oder Satz manuell ändern (falls die Automatik hier mal daneben liegt)</summary>
                   <form method="post" action="/reise/{rcode}/vma/{vid}/speichern" style="margin-top:6px;display:flex;gap:6px;align-items:center;flex-wrap:wrap">
-                    <input type="hidden" name="land_code" value="{lcode_t}">
                     <input type="hidden" name="ist_halber_satz" value="{'1' if ist_halb else ''}">
                     <input type="hidden" name="fruehstueck" value="{'1' if frueh else ''}">
                     <input type="hidden" name="mittagessen" value="{'1' if mittag else ''}">
                     <input type="hidden" name="abendessen" value="{'1' if abend else ''}">
+                    <label>Land: <select name="land_code" style="max-width:230px"><option value="{lcode_t}" selected>{_bw_e(lname_t)} ({lcode_t})</option></select></label>
                     <label>Voller Satz: <input type="number" step="0.01" name="voll_manuell" placeholder="z.B. 28.00" style="width:80px"></label>
                     <label>Halber Satz: <input type="number" step="0.01" name="halb_manuell" placeholder="z.B. 14.00" style="width:80px"></label>
                     <button type="submit" class="btn btn-secondary btn-sm">Übernehmen</button>
+                    <div style="flex-basis:100%;color:var(--muted)">Nur das Land gewählt: Es gilt der Länder-Satz des neuen Landes. Eigener Satz (z. B. für eine Stadt): voller und halber Satz beide ausfüllen.</div>
                   </form>
                 </details>
                 {trenn_select(rcode, vid, trennung) if vd and vd.weekday() in (5,6) else ""}
@@ -9801,6 +9833,19 @@ def reise_detail(code: str, request: Request):
               </div>
               {tagesablauf_html(vd, rcode)}
             </div>"""
+
+        if vma_tage_rows:
+            # Länderliste nur einmal als Vorlage; sie wird beim Aufklappen des Tages in die Auswahl gefüllt
+            tage_blocks = (
+                '<template id="land-vorlage">' + mod_laender.land_optionen_vma_html() + '</template>'
+                '<script>function landFuellen(d){'
+                'var s=d.querySelector("select[name=land_code]");'
+                'if(!d.open||!s||s.options.length>1)return;'
+                'var w=s.value,t=s.options[0].text;'
+                's.innerHTML=document.getElementById("land-vorlage").innerHTML;'
+                'var ok=false;for(var i=0;i<s.options.length;i++){if(s.options[i].value===w){ok=true;break;}}'
+                'if(!ok){var o=document.createElement("option");o.value=w;o.text=t;s.insertBefore(o,s.firstChild);}'
+                's.value=w;}</script>') + tage_blocks
 
         if standard_tage:
             tage_blocks = (f'<div style="padding:10px 16px;font-size:12px;color:#92400e;background:#fffbeb;'
