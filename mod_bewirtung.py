@@ -722,6 +722,22 @@ def kosten_abgleichen(db, bid: int | None = None) -> int:
     return geaendert
 
 
+def zusatzbelege_der_reise(db, reise_code: str) -> dict:
+    """Eigenbelege der Reise (Bewirtungsbeleg / Zusatzbeleg Verpflegung) für die Übersicht im Abschluss:
+    {beleg_id des Nebenbelegs: {"bw_id", "nummer", "art", "haupt" (Originalbeleg), "status"}}."""
+    cur = db.cursor()
+    cur.execute("SELECT beleg_id, id, nummer, art, hauptbeleg_id, status FROM bewirtungen "
+                f"WHERE reise_code={ph()} AND beleg_id IS NOT NULL ORDER BY id", (reise_code,))
+    out = {}
+    for r in cur.fetchall():
+        g = lambda k, i: r[k] if hasattr(r, "keys") else r[i]
+        out[g("beleg_id", 0)] = {"bw_id": g("id", 1), "nummer": g("nummer", 2),
+                                 "art": g("art", 3) if g("art", 3) in ARTEN else "gaeste",
+                                 "haupt": g("hauptbeleg_id", 4), "status": g("status", 5)}
+    cur.close()
+    return out
+
+
 def teilbetraege_der_reise(db, reise_code: str) -> dict:
     """Bestätigte Bewirtungen mit Teilbetrag (z. B. 70 von 520 EUR auf einer Hotelrechnung):
     {hauptbeleg_id: {"teilbetrag", "betrag", "waehrung", "nummer", "beleg_id"}}.

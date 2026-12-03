@@ -22,7 +22,7 @@ import re
 from html import escape as _esc
 
 # Für diese App-Version wurde das Handbuch zuletzt inhaltlich geprüft.
-DOKU_GEPRUEFT_FUER = "3.78"
+DOKU_GEPRUEFT_FUER = "3.79"
 
 TEILE = {
     "A": "Teil A – Anleitung für Reisende",
@@ -362,6 +362,7 @@ KAPITEL = [
         ]),
         ("p", "Bitte **am selben Tag** ausfüllen, solange du dich genau erinnerst; das Finanzamt verlangt zeitnahe Angaben. "
               "Nach dem Bestätigen ist der Zusatzbeleg gesperrt. Änderungen gehen nur als neue Version („Korrektur“)."),
+        ("p", "Im **Abschluss** stehen die Zusatzbelege nicht in der Kostenliste, sondern unter der eigenen Überschrift **„Zusatzbelege Bewirtung“**. Sie haben keinen Betrag und brauchen keinen Kurs; der Betrag steht im Originalbeleg, in dessen Zeile ein Hinweis „🍽 Zusatzbeleg … ✓“ auf den Zusatzbeleg verweist."),
         ("hinweis", "Ohne Zusatzbeleg kann die Reise **nicht abgeschlossen** werden. Wenn du an einem Beleg gar nicht essen warst oder er keine Verpflegung ist, sag dem Organisator Bescheid: Er kann den Beleg mit Begründung auf „Entfällt“ setzen."),
     ]},
     {"id": "a-bargeld", "teil": "A", "titel": "Reisevorschuss und Bargeld", "bloecke": [

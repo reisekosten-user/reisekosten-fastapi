@@ -131,6 +131,9 @@ mod_doku.SESSION_QUELLE = SESSION_SECRET_HERKUNFT      # für die Prüfung der E
 # "zeit" = Datum und Uhrzeit der Auslieferung (Ortszeit), "aenderungen" = 2-3 kurze Zeilen
 # zur Vorgängerversion. APP_VERSION wird automatisch aus dem obersten Eintrag gelesen.
 VERSIONEN = [
+    {"version": "3.79", "zeit": "2026-12-03 11:20", "aenderungen": [
+        "Abschluss (Seite und PDF): Bewirtungs-Zusatzbelege stehen nicht mehr in der Kostenliste, sondern unter eigener Überschrift „Zusatzbelege Bewirtung (n)“ mit Verweis auf den Originalbeleg. Sie haben keinen Betrag und brauchen keinen Kurs, der Hinweis „Kurs fehlt“ entfällt. In der Zeile des Originalbelegs steht „🍽 Zusatzbeleg … ✓“. Die Zusatzbelege bleiben als Anlagen im Abschluss-PDF und in der Habel-Übergabe enthalten.",
+    ]},
     {"version": "3.78", "zeit": "2026-12-02 13:30", "aenderungen": [
         "Outlook-Aktualisierung kürzer: Wechselt ein Eintrag von Flug zu Zug (oder umgekehrt, z. B. Lufthansa Express Rail), steht in der Mail nur noch eine Zeile („Jetzt Zug statt Flug – Zeiten unverändert“) statt fünf Folgezeilen. Der Betreff nennt nur das Wesentliche („Aktualisiert (jetzt Zug): …“). In Aktualisierungs-Mails entfällt der überflüssige Satz „Bei Änderungen der Buchung wird dieser Termin automatisch aktualisiert“.",
     ]},
@@ -5130,10 +5133,15 @@ def reise_abschluss(code: str):
             _db_t = get_db()
             try:
                 teil_map = bw.teilbetraege_der_reise(_db_t, rcode)
+                zusatz_info = bw.zusatzbelege_der_reise(_db_t, rcode)
             finally:
                 _db_t.close()
         except Exception:
-            teil_map = {}
+            teil_map, zusatz_info = {}, {}
+        zusatz_nach_haupt = {}       # Zusatzbelege hängen am Originalbeleg (Hinweis in dessen Zeile)
+        for _zi in zusatz_info.values():
+            if _zi["status"] == "bestaetigt" and _zi["haupt"]:
+                zusatz_nach_haupt.setdefault(_zi["haupt"], []).append(_zi)
 
         # VMA berechnen
         vma_total_netto = sum(float(g(v,"vma_netto",10) or 0) for v in vma_rows)
@@ -5237,7 +5245,10 @@ def reise_abschluss(code: str):
         kosten_html = ""
         summen = {}  # pro Transportart
         vorlaeufig_ids = {g(b,"id",0) for b in vorlaeufig}
+        zusatz_rows = [b for b in rechnungen if (g(b,"belegart",1) or "") == "Bewirtungsbeleg"]
         for b in rechnungen + vorlaeufig:
+            if (g(b,"belegart",1) or "") == "Bewirtungsbeleg":
+                continue                 # Zusatzbelege stehen unten unter eigener Überschrift (kein Betrag, kein Kurs)
             bid2=g(b,"id",0); art=g(b,"belegart",1) or "–"
             ist_vorlaeufig = bid2 in vorlaeufig_ids
             typ=g(b,"transportart",2) or "Sonstiges"
@@ -5283,7 +5294,7 @@ def reise_abschluss(code: str):
                     bet_s += f" = {float(betrag_eur_final_b):.2f} EUR" + (" (Anteil der Buchung)" if an_b else "")
                 elif betrag_eur_b:
                     bet_s += f" ≈ {float(betrag_eur_b):.2f} EUR (Kurs: {kurs})"
-                else:
+                elif brutto:
                     bet_s += f' <span style="color:#ef4444">⚠ Kurs fehlt</span>'
                 mwst_s = "Ausland"
             if nebenkosten_b:
@@ -5321,11 +5332,15 @@ def reise_abschluss(code: str):
             else:
                 summen[typ] = summen.get(typ, 0) + eur_val
 
+            zus_marker = "".join(
+                f'<br><a href="/bewirtung/{z["bw_id"]}" style="font-size:10px;color:#7c3aed;text-decoration:none" '
+                f'title="Unterschriebener Zusatzbeleg zu diesem Beleg">🍽 Zusatzbeleg {_bw_e(z["nummer"])} ✓</a>'
+                for z in zusatz_nach_haupt.get(bid2, []))
             kosten_html += f"""<tr{' style="background:#fff7ed"' if ist_vorlaeufig else ''}>
                 <td>{fdat(bd)}</td>
                 <td><span style="font-size:11px;background:#f1f5f9;padding:1px 6px;
                     border-radius:4px">{typ_label}</span></td>
-                <td><b>{anbieter}</b></td>
+                <td><b>{anbieter}</b>{zus_marker}</td>
                 <td style="font-family:monospace;font-size:11px;color:#64748b">{rechnr}</td>
                 <td style="text-align:right;font-family:monospace">
                     {bet_s}</td>
@@ -5371,6 +5386,8 @@ def reise_abschluss(code: str):
                 <td style="text-align:center">–</td>
                 <td><a href="/beleg/{bu_id}" style="color:var(--blue);font-weight:600;text-decoration:none">#{bu_id}</a></td>
             </tr>"""
+
+        zusatz_html = _zusatz_abschnitt_html(_zusatz_eintraege(zusatz_rows, zusatz_info, belege, g, 0, 4, 6, 22))
 
         # Prüfstatus-Zusammenfassung (für den grünen/roten Gesamthinweis)
         alle_geprueft = all(bool(g(b,"geprueft",22)) for b in (rechnungen + vorlaeufig)) if (rechnungen or vorlaeufig) else True
@@ -5729,6 +5746,7 @@ def reise_abschluss(code: str):
             </table>
           </div>
         </div>
+        {zusatz_html}
         {gruppen_block_html}"""
 
         return HTMLResponse(shell(f"Abschluss {rcode}", content, "reisen"))
@@ -5794,10 +5812,11 @@ def abschluss_pdf_antwort(code: str, mit_originalen: bool = True, anlagen_namen:
             _db_t = get_db()
             try:
                 teil_map = bw.teilbetraege_der_reise(_db_t, rcode)
+                zusatz_info = bw.zusatzbelege_der_reise(_db_t, rcode)
             finally:
                 _db_t.close()
         except Exception:
-            teil_map = {}
+            teil_map, zusatz_info = {}, {}
 
         vma_total_netto = sum(float(g(v,"vma_netto",9) or 0) for v in vma_rows)
         trennung_total = sum(float(g(v,"trennungspauschale",10) or 0) for v in vma_rows)
@@ -6029,6 +6048,8 @@ def abschluss_pdf_antwort(code: str, mit_originalen: bool = True, anlagen_namen:
         if rechnungen or rest_zeilen:
             kosten_daten = [["Datum","Anbieter","Betrag","MwSt","Final","Geprüft"]]
             for b in rechnungen:
+                if (g(b,"belegart",1) or "") == "Bewirtungsbeleg":
+                    continue             # Zusatzbelege stehen unten unter eigener Überschrift
                 bd = g(b,"belegdatum",3)
                 if isinstance(bd,str):
                     try: bd = date.fromisoformat(bd[:10])
@@ -6090,6 +6111,17 @@ def abschluss_pdf_antwort(code: str, mit_originalen: bool = True, anlagen_namen:
                 story.append(Paragraph("Aufteilung Rechnung und Bewirtung (die Gesamtsumme bleibt unverändert):", styles["Normal"]))
                 for zeile_t in teil_zeilen:
                     story.append(Paragraph("– " + esc(zeile_t), styles["Normal"]))
+            zus_eintraege = _zusatz_eintraege([b for b in rechnungen if (g(b,"belegart",1) or "") == "Bewirtungsbeleg"],
+                                              zusatz_info, belege, g, 0, 2, 3, 14)
+            if zus_eintraege:
+                story.append(Spacer(1, 3*mm))
+                story.append(Paragraph(f"Zusatzbelege Bewirtung ({len(zus_eintraege)})", styles["Heading3"]))
+                story.append(Paragraph("Eigenbelege mit Anwesenden, Anlass und Unterschrift – ohne eigenen Betrag, der Betrag steht im Originalbeleg:",
+                                       styles["Normal"]))
+                for e_z in zus_eintraege:
+                    story.append(Paragraph("– " + esc(f"{e_z['nummer']} · {e_z['art']} · zu Beleg #{e_z['haupt_id'] or '–'} {e_z['haupt']} · "
+                                                      f"Beleg #{e_z['beleg_id']} · geprüft: {'ja' if e_z['geprueft'] else 'nein'}"),
+                                           styles["Normal"]))
             for nid in kat["nachweis"]:
                 nb = deck_by_id[nid]
                 story.append(Spacer(1, 2*mm))
@@ -12171,6 +12203,59 @@ def _bw_form_aus_request(form, info: dict) -> dict:
 
 
 # ── Zusatzbelege zur Verpflegung (v3.76) ──────────────────────────────────────────────────────────────────
+def _de_datum(d) -> str:
+    try:
+        return date.fromisoformat(str(d)[:10]).strftime("%d.%m.%Y")
+    except Exception:
+        return "–"
+
+
+def _zusatz_eintraege(zusatz_rows, zusatz_info: dict, belege, g, i_id, i_anbieter, i_datum, i_geprueft) -> list:
+    """Eigenbelege (Bewirtung/Zusatzbeleg Verpflegung) für die Übersicht: ein Eintrag je Nebenbeleg mit Verweis auf den Originalbeleg."""
+    haupt_txt = {g(x, "id", i_id): "%s, %s" % (g(x, "anbieter", i_anbieter) or "–", _de_datum(g(x, "belegdatum", i_datum)))
+                 for x in belege}
+    out = []
+    for r in zusatz_rows:
+        zid = g(r, "id", i_id)
+        zi = zusatz_info.get(zid) or {}
+        out.append({"beleg_id": zid, "geprueft": bool(g(r, "geprueft", i_geprueft)), "bw_id": zi.get("bw_id"),
+                    "nummer": zi.get("nummer") or "#%s" % zid, "art": bw.ARTEN.get(zi.get("art"), bw.ARTEN["gaeste"]),
+                    "status": zi.get("status") or "bestaetigt", "haupt_id": zi.get("haupt"),
+                    "haupt": haupt_txt.get(zi.get("haupt"), "")})
+    return out
+
+
+def _zusatz_abschnitt_html(eintraege: list) -> str:
+    """Eigene Überschrift „Zusatzbelege Bewirtung“ im Abschluss: keine Beträge, kein Kurs – der Betrag steht im Originalbeleg."""
+    if not eintraege:
+        return ""
+    zaehl = {}
+    for e in eintraege:
+        zaehl[e["art"]] = zaehl.get(e["art"], 0) + 1
+    zusammen = " · ".join("%d × %s" % (n, a) for a, n in zaehl.items())
+    zeilen = ""
+    for e in eintraege:
+        nr = (f'<a href="/bewirtung/{e["bw_id"]}" style="color:var(--blue);font-weight:600;text-decoration:none">{_bw_e(e["nummer"])}</a>'
+              if e["bw_id"] else _bw_e(e["nummer"]))
+        haupt = (f'<a href="/beleg/{e["haupt_id"]}" style="color:var(--blue);text-decoration:none">#{e["haupt_id"]}</a> {_bw_e(e["haupt"])}'
+                 if e["haupt_id"] else "–")
+        gp = ('<span style="color:#059669;font-weight:700" title="Geprüft">✓</span>' if e["geprueft"] else
+              '<span style="color:#ef4444;font-weight:700" title="Noch nicht geprüft">✗</span>')
+        ers_txt = ' <span style="color:var(--muted);font-size:11px">(ersetzt)</span>' if e["status"] == "ersetzt" else ""
+        zeilen += (f'<tr><td>{nr}{ers_txt}</td><td>{_bw_e(e["art"])}</td><td>{haupt}</td><td style="text-align:center">{gp}</td>'
+                   f'<td><a href="/beleg/{e["beleg_id"]}" style="color:var(--blue);font-weight:600;text-decoration:none;margin-right:8px">#{e["beleg_id"]}</a>'
+                   f'<a href="/beleg/{e["beleg_id"]}/pdf/original" target="_blank" class="btn btn-secondary btn-sm">PDF</a></td></tr>')
+    return f"""
+        <div class="card" style="margin-top:16px">
+          <div class="card-header"><span class="card-title">🍽 Zusatzbelege Bewirtung ({len(eintraege)})</span>
+            <span style="font-size:12px;color:#64748b">{_bw_e(zusammen)}</span></div>
+          <div style="padding:8px 16px;font-size:12px;color:#64748b">Eigenbelege mit Anwesenden, Anlass und Unterschrift. Sie haben keinen eigenen Betrag und brauchen keinen Kurs; der Betrag steht im Originalbeleg.</div>
+          <div class="table-wrap"><table>
+            <thead><tr><th>Nummer</th><th>Art</th><th>Originalbeleg</th><th style="text-align:center">Geprüft</th><th>Beleg</th></tr></thead>
+            <tbody>{zeilen}</tbody></table></div>
+        </div>"""
+
+
 def _zb_zeit(iso) -> str:
     """'2026-12-02T09:52:00' (UTC) -> '02.12. 10:52' (Ortszeit)."""
     if not iso:
