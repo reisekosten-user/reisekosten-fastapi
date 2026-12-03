@@ -22,7 +22,7 @@ import re
 from html import escape as _esc
 
 # Für diese App-Version wurde das Handbuch zuletzt inhaltlich geprüft.
-DOKU_GEPRUEFT_FUER = "3.80"
+DOKU_GEPRUEFT_FUER = "3.81"
 
 TEILE = {
     "A": "Teil A – Anleitung für Reisende",
@@ -833,7 +833,7 @@ KAPITEL = [
               "Die Reisenden tragen die Haken im Portal ein; Organisatoren können sie hier ändern."),
         ("h3", "Von Hand eingreifen"),
         ("ul", [
-            "**Land oder Satz manuell ändern** (aufklappbar am Tag): Land wählen, wenn die Automatik das falsche Land erkannt hat; es gilt dann der Länder-Satz des gewählten Landes. Für einen eigenen Satz (z. B. für eine Stadt) **voller und halber Satz** in EUR eintragen (beide ausfüllen). Der Tag ist danach als „manuell“ markiert, der Satz bleibt auch beim Anhaken von Frühstück, Mittag oder Abend erhalten. Hat das gewählte Land noch keinen Satz, erscheint ein Hinweis (Platzhalter 28/14 EUR): dann den Satz selbst eintragen oder unter **VMA-Sätze** importieren.",
+            "**Land oder Satz manuell ändern** (aufklappbar am Tag): Land wählen, wenn die Automatik das falsche Land erkannt hat; es gilt dann der Länder-Satz des gewählten Landes. Für einen eigenen Satz (z. B. für eine Stadt) **voller und halber Satz** in EUR eintragen (beide ausfüllen). Unter dem Land steht der gültige Satz („Satz 66.00 / ½ 44.00 EUR“), in den Feldern steht er als Vorgabe. Der Tag ist danach als „manuell“ markiert, der Satz bleibt auch beim Anhaken von Frühstück, Mittag oder Abend erhalten. Hat das gewählte Land noch keinen Satz, erscheint ein Hinweis (Platzhalter 28/14 EUR): dann den Satz selbst eintragen oder unter **VMA-Sätze** importieren.",
             "**↺ Auto** am Tag: nimmt die manuelle Markierung zurück; Land und Sätze werden wieder automatisch ermittelt.",
             "**🔄 VMA neu berechnen** (Reise-Seite): rechnet die Tage der Reise neu. Normalerweise nicht nötig, weil die App automatisch rechnet. Tage mit „manuell“ bleiben unverändert (dort zuerst ↺ Auto).",
         ]),

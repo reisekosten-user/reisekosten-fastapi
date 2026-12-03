@@ -131,6 +131,9 @@ mod_doku.SESSION_QUELLE = SESSION_SECRET_HERKUNFT      # für die Prüfung der E
 # "zeit" = Datum und Uhrzeit der Auslieferung (Ortszeit), "aenderungen" = 2-3 kurze Zeilen
 # zur Vorgängerversion. APP_VERSION wird automatisch aus dem obersten Eintrag gelesen.
 VERSIONEN = [
+    {"version": "3.81", "zeit": "2026-12-03 17:30", "aenderungen": [
+        "VMA-Tag: Unter dem Land steht jetzt der gültige Satz („Satz 66.00 / ½ 44.00 EUR“). Im Aufklapper „Land oder Satz manuell ändern“ zeigen die Felder für voller und halber Satz den aktuellen Wert, so ist nach dem Übernehmen sofort zu sehen, womit gerechnet wird.",
+    ]},
     {"version": "3.80", "zeit": "2026-12-03 14:45", "aenderungen": [
         "VMA-Tag: Im Aufklapper „Land oder Satz manuell ändern“ lässt sich jetzt auch das Land des Tages wählen (z. B. wenn die Automatik das falsche Land erkannt hat). Es gilt der Länder-Satz des gewählten Landes; ein eigener Satz (z. B. für eine Stadt) kann zusätzlich eingetragen werden. Hat ein Land noch keinen Satz, zeigt der Tag einen Hinweis.",
         "Ein von Hand gesetzter Satz bleibt jetzt auch erhalten, wenn danach Frühstück, Mittag oder Abend angehakt wird (vorher rechnete die Automatik den Satz neu).",
@@ -9720,6 +9723,12 @@ def reise_detail(code: str, request: Request):
             satz_fest_html = (f'<input type="hidden" name="voll_manuell" value="{float(satz_voll_t):.2f}">'
                               f'<input type="hidden" name="halb_manuell" value="{float(satz_halb_t):.2f}">'
                               if quelle_t == "manuell" and satz_voll_t is not None and satz_halb_t is not None else "")
+            satz_txt = ""
+            satz_platzhalter_voll = satz_platzhalter_halb = "z.B. 28.00"
+            if satz_voll_t is not None and satz_halb_t is not None:
+                satz_txt = f" · Satz {float(satz_voll_t):.2f} / ½ {float(satz_halb_t):.2f} EUR"
+                satz_platzhalter_voll = f"aktuell {float(satz_voll_t):.2f}"
+                satz_platzhalter_halb = f"aktuell {float(satz_halb_t):.2f}"
             vma_tage_summe += netto
             trennung_summe += trennung
 
@@ -9792,7 +9801,7 @@ def reise_detail(code: str, request: Request):
                 <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
                   <div>
                     <div style="font-weight:700;color:var(--text);font-size:14px">{datum_txt} {halb_badge}</div>
-                    <div style="font-size:11px;color:var(--muted);margin-top:2px">🌍 {lname_t} ({lcode_t})</div>
+                    <div style="font-size:11px;color:var(--muted);margin-top:2px">🌍 {lname_t} ({lcode_t}){satz_txt}</div>
                     {kein_land_html}
                     {satz_hinweis_html}
                   </div>
@@ -9821,8 +9830,8 @@ def reise_detail(code: str, request: Request):
                     <input type="hidden" name="mittagessen" value="{'1' if mittag else ''}">
                     <input type="hidden" name="abendessen" value="{'1' if abend else ''}">
                     <label>Land: <select name="land_code" style="max-width:230px"><option value="{lcode_t}" selected>{_bw_e(lname_t)} ({lcode_t})</option></select></label>
-                    <label>Voller Satz: <input type="number" step="0.01" name="voll_manuell" placeholder="z.B. 28.00" style="width:80px"></label>
-                    <label>Halber Satz: <input type="number" step="0.01" name="halb_manuell" placeholder="z.B. 14.00" style="width:80px"></label>
+                    <label>Voller Satz: <input type="number" step="0.01" name="voll_manuell" placeholder="{satz_platzhalter_voll}" style="width:110px"></label>
+                    <label>Halber Satz: <input type="number" step="0.01" name="halb_manuell" placeholder="{satz_platzhalter_halb}" style="width:110px"></label>
                     <button type="submit" class="btn btn-secondary btn-sm">Übernehmen</button>
                     <div style="flex-basis:100%;color:var(--muted)">Nur das Land gewählt: Es gilt der Länder-Satz des neuen Landes. Eigener Satz (z. B. für eine Stadt): voller und halber Satz beide ausfüllen.</div>
                   </form>
