@@ -22,7 +22,7 @@ import re
 from html import escape as _esc
 
 # Für diese App-Version wurde das Handbuch zuletzt inhaltlich geprüft.
-DOKU_GEPRUEFT_FUER = "3.81"
+DOKU_GEPRUEFT_FUER = "3.82"
 
 TEILE = {
     "A": "Teil A – Anleitung für Reisende",
@@ -160,6 +160,7 @@ SEITEN = [
     ("/reise/{code}/habel", "Übergabe an Habel: Prüfstand und Senden", "b-habel"),
     ("/reise/{code}/habel/vorschau", "Vorschau der Habel-Mail (sendet nichts)", "b-habel"),
     ("/reise/{code}/habel/datei/{datei}", "Einzelne Datei der Habel-Mail öffnen", "b-habel"),
+    ("/reise/{code}/erklaerung/{kuerzel}/pdf", "Unterschriebene Erklärung und Freigabe eines Reisenden als PDF (Organisator)", "b-erklaerung"),
     ("/reise/{code}/kalender", "Outlook-Einladungen der Reise: Status und „Jetzt senden“", "b-kalender"),
     ("/einstellungen/kalender-antworten", "Alte Kalender-Antworten und Abwesenheitsnotizen („Mail: Accepted: …“, „Mail: Automatische Antwort: …“) als Belege auflisten und löschen", "b-eingang"),
     ("/reise/{code}/absage", "Reise absagen oder verschieben (Formular)", "b-absage"),
@@ -198,6 +199,7 @@ SEITEN = [
     ("/einstellungen/kreditkarten/ausland/csv", "Dieselbe Liste als CSV (Excel)", "b-kk"),
     ("/einstellungen/zuschlaege", "Zuschläge einstellen: Sätze, Nacht, Feiertage, Probe", "b-zuschlag"),
     ("/einstellungen/zusatzbeleg", "Zusatzbelege Verpflegung: Reisen, Testbetrieb/Echtbetrieb, Test-Adresse, Firmenname", "b-zusatzbeleg"),
+    ("/einstellungen/erklaerung", "Erklärung und Freigabe: Reisen, Stichtag, Testbetrieb/Echtbetrieb, Vier-Augen-Prinzip, Mail-Code", "b-erklaerung"),
     ("/einstellungen/reise-pdfs", "Reise-PDFs: Dokumente hochladen, die in jede Reisemappe kommen (z. B. Krankenversicherung)", "b-reisemappe"),
     ("/einstellungen/reise-pdfs/{pid}/ansehen", "Ein hochgeladenes Reise-PDF ansehen", "b-reisemappe"),
     ("/einstellungen/mail-diagnose", "Mail-Diagnose: Postausgang Schritt für Schritt prüfen", "c-mail"),
@@ -214,6 +216,9 @@ SEITEN = [
     ("/portal/{token}/reiseplan", "Reiseplan als PDF im Portal ansehen (immer aktuell)", "a-start"),
     ("/portal/{token}/visum/{vid}", "Eigenes Visum im Portal ansehen (nur für ein Land dieser Reise)", "a-start"),
     ("/portal/{token}/zusatz", "Liste der Zusatzbelege zur Verpflegung (offen und erledigt)", "a-zusatzbeleg"),
+    ("/portal/{token}/erklaerung", "Abrechnung abgeben: Angaben prüfen, bestätigen, am Bildschirm unterschreiben", "a-erklaerung"),
+    ("/portal/{token}/erklaerung/code", "Code aus der Mail eingeben und Unterschrift abschließen", "a-erklaerung"),
+    ("/portal/{token}/erklaerung/pdf", "Eigene unterschriebene Erklärung als PDF", "a-erklaerung"),
     ("/portal/{token}/zusatz/{beleg_id}", "Zusatzbeleg wählen: mit Gästen, nur Kollegen, nur ich (Link aus der Mail)", "a-zusatzbeleg"),
     ("/portal/{token}/bewirtung/neu", "Bewirtungsbeleg im Portal anlegen", "a-bewirtung"),
     ("/portal/{token}/bewirtung/{bid}/bearbeiten", "Bewirtungsbeleg-Entwurf bearbeiten", "a-bewirtung"),
@@ -364,6 +369,20 @@ KAPITEL = [
               "Nach dem Bestätigen ist der Zusatzbeleg gesperrt. Änderungen gehen nur als neue Version („Korrektur“)."),
         ("p", "Im **Abschluss** stehen die Zusatzbelege nicht in der Kostenliste, sondern unter der eigenen Überschrift **„Zusatzbelege Bewirtung“**. Sie haben keinen Betrag und brauchen keinen Kurs; der Betrag steht im Originalbeleg, in dessen Zeile ein Hinweis „🍽 Zusatzbeleg … ✓“ auf den Zusatzbeleg verweist."),
         ("hinweis", "Ohne Zusatzbeleg kann die Reise **nicht abgeschlossen** werden. Wenn du an einem Beleg gar nicht essen warst oder er keine Verpflegung ist, sag dem Organisator Bescheid: Er kann den Beleg mit Begründung auf „Entfällt“ setzen."),
+    ]},
+    {"id": "a-erklaerung", "teil": "A", "titel": "Abrechnung abgeben und unterschreiben", "bloecke": [
+        ("p", "Wenn die Reise vorbei ist und alle Belege hochgeladen sind, bestätigst du deine Abrechnung **mit deiner Unterschrift**. "
+              "Du bekommst dazu eine **Mail mit Link** (oder tippst im Portal oben auf „Abrechnung abgeben und unterschreiben“). Es dauert etwa drei Minuten, auch am Handy."),
+        ("ol", [
+            "**Prüfen:** Du siehst, was du abgibst: Belege, Reisetage, Kilometer, Zusatzbelege. Stimmt etwas nicht, geh zurück zur Reise, ändere es oder lade den Beleg hoch.",
+            "**Vier Aussagen bestätigen:** alle Belege eingereicht, Angaben richtig, Kosten tatsächlich entstanden (keine Doppelerstattung), Folgen falscher Angaben bekannt. Ohne alle vier Haken geht es nicht.",
+            "**Name eingeben** und im Feld **mit Finger oder Maus unterschreiben**.",
+            "**Code aus der Mail eingeben:** Du bekommst einen 6-stelligen Code an deine Firmen-Mail-Adresse. Er gilt 15 Minuten.",
+            "Fertig: Du bekommst eine **Kopie als PDF** per Mail. Danach prüft ein Kollege deine Abrechnung und gibt sie frei.",
+        ]),
+        ("p", "Ändert sich danach etwas an deinen Angaben (z. B. ein neuer Beleg oder eine geänderte Zeit), wird die Unterschrift **ungültig** und du musst neu unterschreiben. "
+              "Schickt der Prüfer die Abrechnung zurück, steht der Grund in der Mail und im Portal."),
+        ("hinweis", "Solange noch ein Zusatzbeleg zur Verpflegung fehlt, kannst du noch nicht unterschreiben. Erst die Zusatzbelege ausfüllen."),
     ]},
     {"id": "a-bargeld", "teil": "A", "titel": "Reisevorschuss und Bargeld", "bloecke": [
         ("p", "Die Karte **„💵 Reisevorschuss / Bargeld“** zeigt dein Bargeld-Konto der Reise."),
@@ -960,6 +979,37 @@ KAPITEL = [
         ("p", "**Scharf schalten:** Der Knopf „Jetzt scharf schalten“ setzt in einem Schritt alle Reisen (*), Echtbetrieb und den Stichtag auf die nächste Belegnummer. "
               "So gilt die Pflicht nur für Belege, die ab diesem Moment neu angelegt werden. Test-Adresse und Firmenname bleiben erhalten."),
         ("hinweis", "Im Testbetrieb enthält der Link das Portal des Reisenden. Wer ihn öffnet, bestätigt unter dessen Namen (der Name muss zur Bestätigung eingegeben werden)."),
+    ]},
+    {"id": "b-erklaerung", "teil": "B", "titel": "Erklärung des Reisenden und Freigabe (Organisator)", "bloecke": [
+        ("p", "Vor der Übergabe an Habel bestätigt jeder Reisende seine Abrechnung mit gezeichneter Unterschrift und Mail-Code. Danach prüft ein **anderer Organisator** (Vier-Augen-Prinzip) und gibt frei. "
+              "Das ist eine einfache elektronische Signatur nach eIDAS (Art. 3 Nr. 10) mit Nachweisdaten. Für eine interne Reisekostenabrechnung genügt das; eine qualifizierte Signatur ist nicht nötig. "
+              "Aufbewahrung wie die Reisekostenabrechnung."),
+        ("h3", "Ablauf"),
+        ("ol", [
+            "Die Reise ist beendet. Die App schickt dem Reisenden **eine Mail mit Link**, wenn keine Zusatzbelege mehr offen sind; **Erinnerung** nach 3 Tagen, höchstens 3 Mal. Der Knopf **Jetzt zur Abgabe auffordern** auf der Reise-Seite sendet sofort.",
+            "Der Reisende prüft, bestätigt vier Aussagen, unterschreibt am Bildschirm und gibt den **Mail-Code** ein. Es entsteht eine PDF-Seite mit Wortlaut, Zeitpunkt, IP-Adresse, Gerät, Unterschrift und **Prüfsumme (SHA-256)**.",
+            "Du siehst auf der Reise-Seite die Karte **„Erklärung des Reisenden und Freigabe“**. Prüfe die Belege (alle müssen als geprüft markiert sein) und klicke **Freigeben**, optional mit Vermerk. **Zurückschicken** braucht einen Grund; der Reisende bekommt ihn per Mail.",
+            "Erst wenn Erklärung und Freigabe vorliegen, ist die **Übergabe an Habel** möglich. Die PDF „Erklärung und Freigabe“ hängt dann automatisch an der Mail. Bis dahin ist die Übergabe gesperrt, der Abschluss zeigt oben einen roten Hinweis, die ToDo-Liste eine Zeile.",
+        ]),
+        ("h3", "Schutz vor nachträglichen Änderungen"),
+        ("ul", [
+            "Bei der Unterschrift wird eine **Prüfsumme über die Angaben des Reisenden** gebildet (Belege samt Dateien, Reisetage, Kilometer, Zusatzbelege). Ändert sich etwas, zeigt die Karte „nach der Unterschrift geändert“ mit den Änderungen; der Reisende muss neu unterschreiben.",
+            "Bei der Freigabe kommt eine Prüfsumme über **Beträge, Prüfstatus und VMA** dazu. Ändert sich danach etwas, ist die Freigabe ungültig und muss erneuert werden.",
+            "Jeder Schritt steht mit Zeit, Person und IP im **Protokoll** (auf der Karte aufklappbar und im PDF).",
+        ]),
+        ("h3", "Ausnahme und Selbstfreigabe"),
+        ("p", "**Erklärung entfällt** (mit Begründung) nimmt einen Reisenden aus der Pflicht, z. B. wenn er nicht mehr erreichbar ist; das steht im Protokoll. "
+              "Ist der Prüfer selbst der Reisende, kann er sich **nicht selbst freigeben**. Das Vier-Augen-Prinzip lässt sich unter Einstellungen abschalten, dann genügt die Unterschrift."),
+        ("h3", "Einstellungen"),
+        ("p", "Unter **Einstellungen › Erklärung und Freigabe**:"),
+        ("ul", [
+            "**Gilt für diese Reisen:** Reisecodes mit Komma (z. B. 26-030). Stern * = alle Reisen. Leer = aus. Standard: nur 26-030.",
+            "**Gilt für Reisen mit Rückkehr ab:** Stichtag. Ältere Reisen bleiben unberührt.",
+            "**Betrieb:** *Testbetrieb* schickt alle Mails an die **Test-Adresse** (Betreff beginnt mit „[TEST für …]“); die Unterschrift ist dann jederzeit möglich. *Echtbetrieb* schickt an die Reisenden, Unterschrift erst nach Reiseende.",
+            "**Zweite Prüfung** und **Nachweis (Mail-Code)** lassen sich einzeln abschalten.",
+        ]),
+        ("p", "**Scharf schalten:** setzt alle Reisen (*), Echtbetrieb und den Stichtag auf heute."),
+        ("hinweis", "Der Wortlaut der vier Aussagen sollte einmal vom Steuerberater oder Arbeitsrecht gegengelesen werden. Er steht im Programm (mod_erklaerung.py, Konstante HAKEN) und wird mit jeder Unterschrift im Wortlaut gespeichert."),
     ]},
     {"id": "b-zuschlag", "teil": "B", "titel": "Arbeitsstunden und Zuschläge", "bloecke": [
         ("p", "Die Reisenden tragen im Portal je Tag **Reisezeit** und **Arbeitszeit** (von–bis) ein. Daraus rechnet die App **Stunden und Zuschläge** aus. "

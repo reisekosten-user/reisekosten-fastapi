@@ -38,6 +38,7 @@ import mod_visa
 import mod_abwicklung as abw
 import mod_vorbereitung as vorb
 import mod_zusatzbeleg as zb
+import mod_erklaerung as erkl
 import mod_aufraeumen
 import mod_visum
 import mod_doku
@@ -131,6 +132,13 @@ mod_doku.SESSION_QUELLE = SESSION_SECRET_HERKUNFT      # für die Prüfung der E
 # "zeit" = Datum und Uhrzeit der Auslieferung (Ortszeit), "aenderungen" = 2-3 kurze Zeilen
 # zur Vorgängerversion. APP_VERSION wird automatisch aus dem obersten Eintrag gelesen.
 VERSIONEN = [
+    {"version": "3.82", "zeit": "2026-12-03 23:55", "aenderungen": [
+        "Neu: Erklärung des Reisenden und Freigabe (Vier-Augen-Prinzip). Nach dem Reiseende bestätigt jeder Reisende im Portal seine Abrechnung: vier Aussagen, Name, gezeichnete Unterschrift und ein 6-stelliger Code per Mail. Danach gibt ein anderer Organisator auf der Reise-Seite frei oder schickt mit Begründung zurück.",
+        "Ändert sich nach der Unterschrift etwas an Belegen, Reisetagen, Kilometern oder Zusatzbelegen, wird sie ungültig (Prüfsumme); Beträge, Prüfstatus und VMA gelten zusätzlich für die Freigabe. Jeder Schritt steht im Protokoll mit Zeit, Person und IP.",
+        "Ohne Erklärung und Freigabe ist die Übergabe an Habel gesperrt (Abschluss-Hinweis und ToDo-Zeile). Die PDF „Erklärung und Freigabe“ hängt automatisch an der Habel-Mail und steht in der Vorschau.",
+        "Einstellungen › Erklärung und Freigabe: Reisen (Standard nur 26-030), Stichtag, Testbetrieb/Echtbetrieb, Test-Adresse, Vier-Augen-Prinzip und Mail-Code einzeln schaltbar, Knopf „Jetzt scharf schalten“. Aufforderung und Erinnerung (nach 3 Tagen, höchstens 3) laufen im Minuten-Cron mit.",
+        "Tägliche Sicherung enthält jetzt auch die Kilometer-Fahrten und die neuen Tabellen.",
+    ]},
     {"version": "3.81", "zeit": "2026-12-03 17:30", "aenderungen": [
         "VMA-Tag: Unter dem Land steht jetzt der gültige Satz („Satz 66.00 / ½ 44.00 EUR“). Im Aufklapper „Land oder Satz manuell ändern“ zeigen die Felder für voller und halber Satz den aktuellen Wert, so ist nach dem Übernehmen sofort zu sehen, womit gerechnet wird.",
     ]},
@@ -1008,6 +1016,7 @@ async def startup():
     abw.tabelle_sichern()
     vorb.tabelle_sichern()
     zb.tabelle_sichern()
+    erkl.tabelle_sichern()
     try:
         n_mwst = mod_beleg.mwst_flug_bahn_reparieren()
         if n_mwst:
@@ -2673,8 +2682,17 @@ def habel_paket_pruefen(rcode: str) -> dict:
         luecken_h = deckung_mod.luecken(deckung_mod.belege_der_reise(rcode))
     except Exception:
         luecken_h = []
+    try:   # v3.82: gültige Erklärungen der Reisenden gehen als eigene PDF mit
+        _db_e = get_db()
+        try:
+            erklaerungen = erkl.gueltige_erklaerungen(_db_e, rcode)
+        finally:
+            _db_e.close()
+    except Exception:
+        erklaerungen = []
     return {"reise": reise, "mitarbeiter": namen, "belege": belege, "offen": offen, "ohne_original": ohne_original,
-            "luecken": luecken_h, "bereits": bool(belege) and all(b["gesendet_am"] for b in belege)}
+            "luecken": luecken_h, "bereits": bool(belege) and all(b["gesendet_am"] for b in belege),
+            "erklaerungen": erklaerungen}
 
 
 def habel_hindernisse(info: dict) -> list:
@@ -2691,6 +2709,9 @@ def habel_hindernisse(info: dict) -> list:
     zusatz = zb.offene_fuer_reise(((info.get("reise") or {}).get("code")) or "")
     if zusatz:
         h.append(zb.sperrtext(zusatz))
+    erklaerung = erkl.offene_fuer_reise(((info.get("reise") or {}).get("code")) or "")
+    if erklaerung:
+        h.append(erkl.sperrtext(erklaerung))
     return h
 
 
@@ -2875,6 +2896,15 @@ def habel_paket_bauen(info: dict, grenze_pruefen: bool = True) -> list:
     if getattr(antwort, "media_type", "") != "application/pdf":
         raise ValueError("Die Reisekostenabrechnung konnte nicht erzeugt werden.")
     anhaenge = [(antwort.body, f"Reisekostenabrechnung_{rcode}.pdf")]
+    if info.get("erklaerungen"):
+        _db_e = get_db()
+        try:
+            for e_ in info["erklaerungen"]:
+                anhaenge.append((erkl.pdf_bauen(_db_e, rcode, e_["kuerzel"]), e_["name"]))
+        except Exception as ex:
+            raise ValueError(f"Die Erklärung des Reisenden konnte nicht erzeugt werden: {ex}")
+        finally:
+            _db_e.close()
     for b in info["belege"]:
         try:
             anhaenge.append((pruef_pdf_fuer_beleg(b["id"]), b["name"]))
@@ -2891,15 +2921,18 @@ def habel_mail_inhalt(info: dict) -> tuple:
     """Betreff und Text der Habel-Mail (wird beim Senden und in der Vorschau gleich verwendet)."""
     reise = info["reise"]; rcode = reise["code"]; n = len(info["belege"])
     abr_name = f"Reisekostenabrechnung_{rcode}.pdf"
+    erk = info.get("erklaerungen") or []
+    erk_zeilen = "".join(" - %s  (Erklärung des Reisenden %s und Freigabe)\n" % (x["name"], x["klarname"]) for x in erk)
     liste = "\n".join(" - %s  (%s, %s, %s, %s)" % (
         b["name"], b["art"], b["anbieter"] or "–", fmt_date(b["datum"]) if b["datum"] else "ohne Datum",
         ("%.2f %s" % (float(b["betrag"]), b["waehrung"])) if b["betrag"] else "ohne Betrag") for b in info["belege"])
     betreff = "Reisekostenabrechnung %s – %s (%d Beleg%s)" % (rcode, reise["titel"], n, "" if n == 1 else "e")
     text = ("Reisekostenabrechnung %s – %s\nZeitraum: %s – %s\nReisende: %s\n\n"
-            "Anhänge (%d PDF-Dateien):\n - %s  (Abrechnung)\n%s\n\n"
-            "Alle Belege sind geprüft (Prüf-Deckblatt im jeweiligen PDF).\n"
+            "Anhänge (%d PDF-Dateien):\n - %s  (Abrechnung)\n%s%s\n\n"
+            "Alle Belege sind geprüft (Prüf-Deckblatt im jeweiligen PDF).\n%s"
             % (rcode, reise["titel"], fmt_date(reise["abreise"]), fmt_date(reise["rueckkehr"]),
-               ", ".join(info["mitarbeiter"]) or "–", n + 1, abr_name, liste))
+               ", ".join(info["mitarbeiter"]) or "–", n + 1 + len(erk), abr_name, erk_zeilen, liste,
+               "Die Erklärung des Reisenden (digital unterschrieben) und die Freigabe liegen vor.\n" if erk else ""))
     return betreff, text
 
 
@@ -3003,10 +3036,14 @@ def _habel_vorschau_seite(info: dict) -> str:
             seiten = len(pypdf.PdfReader(io.BytesIO(daten)).pages)
         except Exception:
             seiten = "?"
+        n_erk = len(info.get("erklaerungen") or [])
         if i == 0:
             link, was, hinweis = f"/reise/{e(rcode)}/habel/datei/abrechnung", "Reisekostenabrechnung", ""
+        elif i <= n_erk:
+            x_ = info["erklaerungen"][i - 1]
+            link, was, hinweis = f"/reise/{e(rcode)}/habel/datei/erkl-{e(x_['kuerzel'])}", f"Erklärung und Freigabe · {e(x_['klarname'])}", ""
         else:
-            b = info["belege"][i - 1]
+            b = info["belege"][i - 1 - n_erk]
             link = f"/reise/{e(rcode)}/habel/datei/{b['id']}"
             bet = ("%.2f %s" % (float(b["betrag"]), b["waehrung"])) if b["betrag"] else "ohne Betrag"
             was = "%s · %s · %s" % (e(b["art"]), e(b["anbieter"] or "–"), bet)
@@ -3076,6 +3113,15 @@ def reise_habel_datei(code: str, datei: str, request: Request):
             if getattr(antwort, "media_type", "") != "application/pdf":
                 raise ValueError("Die Reisekostenabrechnung konnte nicht erzeugt werden.")
             daten, name = antwort.body, f"Reisekostenabrechnung_{rcode}.pdf"
+        elif datei.startswith("erkl-"):
+            x_ = next((x for x in info.get("erklaerungen", []) if x["kuerzel"] == datei[5:]), None)
+            if not x_:
+                return HTMLResponse(shell("Nicht gefunden", '<div class="alert alert-err">Zu diesem Reisenden liegt keine gültige Erklärung vor.</div>'), status_code=404)
+            _db_e = get_db()
+            try:
+                daten, name = erkl.pdf_bauen(_db_e, rcode, x_["kuerzel"]), x_["name"]
+            finally:
+                _db_e.close()
         else:
             b = next((x for x in info["belege"] if str(x["id"]) == datei), None)
             if not b:
@@ -5659,6 +5705,9 @@ def reise_abschluss(code: str):
         _zb_offen = zb.offene_fuer_reise(rcode)
         zb_banner = (f'<div class="alert alert-err" style="margin-bottom:16px"><b>Abschluss gesperrt:</b> {_bw_e(zb.sperrtext(_zb_offen))} '
                      f'<a href="/reise/{rcode}#zusatzbeleg" style="font-weight:600">Zur Reise →</a></div>') if _zb_offen else ""
+        _erk_offen = erkl.offene_fuer_reise(rcode)
+        zb_banner += (f'<div class="alert alert-err" style="margin-bottom:16px"><b>Abschluss gesperrt:</b> {_bw_e(erkl.sperrtext(_erk_offen))} '
+                      f'<a href="/reise/{rcode}#erklaerung" style="font-weight:600">Zur Reise →</a></div>') if _erk_offen else ""
         content = f"""
         {zb_banner}
         <div style="display:flex;align-items:flex-start;justify-content:space-between;
@@ -6629,6 +6678,21 @@ def todo_liste_laden() -> list:
                 "text": f'Zusatzbeleg Verpflegung fehlt bei {t["reise_code"]} ({t["anzahl"]})',
                 "sub": "Anwesende, Anlass und Unterschrift – ohne sie ist der Abschluss gesperrt",
                 "url": f'/reise/{t["reise_code"]}#zusatzbeleg'})
+    except Exception: pass
+
+    try:
+        # 10b. v3.82: Erklärung des Reisenden fehlt bzw. Freigabe wartet
+        for t in erkl.alle_offenen():
+            if t["fehlt"]:
+                aufgaben.append({"icon": "✍", "prio": "warn",
+                    "text": f'Erklärung des Reisenden fehlt bei {t["reise_code"]} ({t["fehlt"]})',
+                    "sub": "Unterschrift unter die Abrechnung – ohne sie ist die Übergabe an Habel gesperrt",
+                    "url": f'/reise/{t["reise_code"]}#erklaerung'})
+            if t["freigabe"]:
+                aufgaben.append({"icon": "✅", "prio": "warn",
+                    "text": f'Freigabe wartet bei {t["reise_code"]} ({t["freigabe"]})',
+                    "sub": "Abrechnung prüfen und freigeben (Vier-Augen-Prinzip)",
+                    "url": f'/reise/{t["reise_code"]}#erklaerung'})
     except Exception: pass
 
     try:
@@ -9899,6 +9963,7 @@ def reise_detail(code: str, request: Request):
         {_ueberschneidungs_banner_fuer_reise(rcode)}
         {vorbereitung_html}
         {_zusatz_karte_fuer_reise(rcode) if ist_organisator(request) else ""}
+        {_erk_karte_fuer_reise(rcode, request) if ist_organisator(request) else ""}
         <div style="display:flex;align-items:flex-start;gap:16px;margin-bottom:20px;flex-wrap:wrap">
           <div style="flex:1">
             <div style="font-family:monospace;font-size:13px;color:var(--muted);margin-bottom:4px">{rcode}</div>
@@ -11164,6 +11229,7 @@ def portal_ansicht(token: str, request: Request):
     </div>"""
 
     bewirtung_html = _bw_portal_karte(token, info)
+    erk_html = _erk_portal_karte(token, info)
     vorschuss_html = _vs_portal_karte(token, info)
     unterlagen_html = _portal_unterlagen_karte(token, info)
     ab_txt = fmt_date(info["abreise"]); zu_txt = fmt_date(info["rueckkehr"])
@@ -11189,6 +11255,7 @@ def portal_ansicht(token: str, request: Request):
       </div>
     </div>
     {banner}
+    {erk_html}
     {unterlagen_html}
     <form method="post" action="/portal/{token}/speichern" id="portalform">
     {km_html}
@@ -11616,6 +11683,12 @@ def cron_flug_alerts_route(key: str = ""):
             result["zusatzbeleg"] = zb_erg
     except Exception as e:
         result["zusatzbeleg"] = {"fehler": str(e)}
+    try:   # v3.82: Aufforderung zur Abrechnung (Erklärung des Reisenden) nach Reiseende bzw. Erinnerung
+        erkl_erg = erkl.lauf()
+        if erkl_erg.get("gesendet") or erkl_erg.get("fehler"):
+            result["erklaerung"] = erkl_erg
+    except Exception as e:
+        result["erklaerung"] = {"fehler": str(e)}
     try:   # v3.68: amtliche VMA-Sätze automatisch holen (monatlich / nach Jahreswechsel; sonst nur eine kleine Prüfung)
         vma_erg = vma_auto_import()
         if vma_erg.get("importiert") or vma_erg.get("fehler"):
@@ -12610,6 +12683,551 @@ def zusatzbeleg_scharf_schalten(request: Request):
         return HTMLResponse(shell("Kein Zugriff", '<div class="alert alert-err">Nur Organisatoren.</div>'), status_code=403)
     zb.scharf_schalten()
     return RedirectResponse("/einstellungen/zusatzbeleg?ok=scharf", status_code=303)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# v3.82: Erklärung des Reisenden (digitale Unterschrift) und Freigabe (Vier-Augen-Prinzip)
+# ═══════════════════════════════════════════════════════════════════════════
+def _erk_fett(t: str) -> str:
+    """**fett** im Wortlaut -> <b>fett</b> (nach dem Escapen)."""
+    return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", _bw_e(t))
+
+
+def _erk_badge(zustand: str, zweite: bool = True) -> str:
+    farben = {"offen": "#fee2e2:#991b1b", "zurueck": "#ffedd5:#9a3412", "unterschrieben": "#dbeafe:#1e40af",
+              "freigegeben": "#dcfce7:#166534", "verzichtet": "#f1f5f9:#475569",
+              "ungueltig": "#fee2e2:#991b1b", "freigabe_ungueltig": "#fee2e2:#991b1b"}
+    bg, fg = farben.get(zustand, "#f1f5f9:#475569").split(":")
+    text = erkl.zustand_text(zustand, zweite)
+    return (f'<span style="font-size:11px;background:{bg};color:{fg};padding:2px 8px;border-radius:10px;'
+            f'white-space:nowrap">{_bw_e(text)}</span>')
+
+
+def _erk_zusammenfassung(roh: dict) -> str:
+    """Was der Reisende mit seiner Unterschrift bestätigt – kurz und lesbar."""
+    sm = erkl.summen(roh)
+    kosten = ", ".join(bw.betrag_text(v, w) for w, v in sm["kosten"].items()) or "–"
+    zeilen = ""
+    for b in roh["belege"]:
+        betrag = "Zusatzbeleg" if b["art"] == "Bewirtungsbeleg" else (bw.betrag_text(b["betrag"], b["waehrung"]) if b["betrag"] is not None else "–")
+        zeilen += (f'<tr><td>#{b["id"]}</td><td>{_bw_e(b["art"])}</td><td>{_bw_e(b["anbieter"] or "–")}</td>'
+                   f'<td>{bw.datum_de(b["datum"])}</td><td style="text-align:right">{_bw_e(betrag)}</td></tr>')
+    tabelle = (f'<div class="table-wrap"><table style="font-size:12px"><thead><tr><th>Nr.</th><th>Art</th><th>Anbieter</th><th>Datum</th>'
+               f'<th style="text-align:right">Betrag</th></tr></thead><tbody>{zeilen}</tbody></table></div>') if zeilen else ""
+    return (f'<div class="bw-box"><dl class="bw-dl">'
+            f'<dt>Belege</dt><dd><b>{sm["belege"]}</b> (Summe je Währung: {_bw_e(kosten)})</dd>'
+            f'<dt>Zusatzbelege</dt><dd><b>{sm["zusatz"]}</b> unterschriebene Zusatzbelege zur Verpflegung</dd>'
+            f'<dt>Reisetage</dt><dd><b>{len(roh["tage"])}</b> Tage mit deinen Zeiten und Mahlzeiten</dd>'
+            f'<dt>Kilometer</dt><dd><b>{_bw_e(str(sm["km"]).replace(".", ","))} km</b> mit dem Privatwagen</dd>'
+            f'<dt>Verpflegung</dt><dd>{bw.betrag_text(sm["vma"])} (Verpflegungsmehraufwand und Trennungspauschale)</dd></dl>'
+            f'{tabelle}</div>')
+
+
+def _erk_portal_karte(token: str, info: dict) -> str:
+    """Karte auf der Portal-Startseite: Stand der Erklärung. Ein Fehler hier darf das Portal nie verhindern."""
+    try:
+        db = get_db()
+        try:
+            cfg = erkl.einstellungen_laden(db)
+            if not erkl.reise_aktiv(db, cfg, info["reise_code"]):
+                return ""
+            s = erkl.status_ermitteln(db, info["reise_code"], info["kuerzel"], cfg)
+            hind = erkl.hindernisse_unterschreiben(db, info["reise_code"], info["kuerzel"], cfg)
+        finally:
+            db.close()
+    except Exception:
+        return ""
+    z = s["zustand"]
+    if z in (erkl.ST_UNTERSCHRIEBEN, erkl.ST_FREIGEGEBEN, "freigabe_ungueltig") or z == erkl.ST_VERZICHTET:
+        pdf = (f' · <a href="/portal/{token}/erklaerung/pdf" target="_blank">PDF ansehen</a>'
+               if z != erkl.ST_VERZICHTET else "")
+        return (f'<div class="alert alert-ok" style="margin:0 0 12px 0;font-size:13px"><b>✍ Abrechnung abgegeben:</b> '
+                f'{_bw_e(erkl.zustand_text(z if z != "freigabe_ungueltig" else erkl.ST_UNTERSCHRIEBEN, s["zweite"]))}{pdf}</div>')
+    if hind and z == erkl.ST_OFFEN:
+        return (f'<div class="alert" style="margin:0 0 12px 0;font-size:13px;background:#f8fafc;border:1px solid var(--border)">'
+                f'<b>✍ Abrechnung abgeben</b> – möglich, sobald deine Reise beendet und alle Zusatzbelege ausgefüllt sind.</div>')
+    titel = {"zurueck": "Abrechnung zurückgeschickt – bitte prüfen und neu unterschreiben",
+             "ungueltig": "Nach deiner Unterschrift wurde etwas geändert – bitte erneut unterschreiben"}.get(
+        z, "Abrechnung abgeben und unterschreiben")
+    return (f'<a href="/portal/{token}/erklaerung" class="alert alert-warn" style="display:block;margin:0 0 12px 0;'
+            f'text-decoration:none;font-size:13px"><b>✍ {_bw_e(titel)}</b><br>'
+            f'Zum Schluss bestätigst du deine Angaben und unterschreibst am Bildschirm. Das dauert etwa drei Minuten. Jetzt öffnen →</a>')
+
+
+def _erk_portal_seite(token: str, info: dict, fehler: str = "", name_wert: str = "", ok: bool = False) -> str:
+    db = get_db()
+    try:
+        cfg = erkl.einstellungen_laden(db)
+        rc, ku = info["reise_code"], info["kuerzel"]
+        if not erkl.reise_aktiv(db, cfg, rc):
+            return ('<div class="card"><div class="card-body"><p>Für diese Reise ist keine Abrechnungs-Erklärung vorgesehen.</p>'
+                    f'<a href="/portal/{token}" class="btn btn-secondary">← Zurück</a></div></div>')
+        s = erkl.status_ermitteln(db, rc, ku, cfg, vermerken=True)
+        hind = erkl.hindernisse_unterschreiben(db, rc, ku, cfg)
+        code_an = erkl.code_offen(s)
+    finally:
+        db.close()
+    z, row, roh = s["zustand"], s["row"] or {}, s["roh"]
+    kopf = (f'<h1 class="page-title" style="margin:0 0 4px 0">✍ Abrechnung abgeben</h1>'
+            f'<p style="font-size:13px;color:var(--muted);margin:0 0 12px 0">Reise <b>{_bw_e(rc)}</b> – {_bw_e(info["titel"])}</p>')
+    fehler_html = f'<div class="alert alert-err" style="margin-bottom:14px">{_bw_e(fehler)}</div>' if fehler else ""
+    zurueck = f'<a href="/portal/{token}" class="btn btn-secondary" style="width:100%;display:block;text-align:center;margin-top:10px">← Zurück zur Reise</a>'
+    # Schon erledigt
+    if z in (erkl.ST_UNTERSCHRIEBEN, erkl.ST_FREIGEGEBEN, "freigabe_ungueltig", erkl.ST_VERZICHTET):
+        if z == erkl.ST_VERZICHTET:
+            return (f'<div class="card"><div class="card-body">{kopf}{fehler_html}<div class="alert alert-ok">Für dich entfällt die Erklärung '
+                    f'({_bw_e(row.get("ausnahme_grund") or "")}).</div>{zurueck}</div></div>')
+        frei = (f'<p style="margin:8px 0 0 0">✓ Freigegeben von <b>{_bw_e(row.get("freigabe_name") or "–")}</b> am {_bw_e(bw.lokal_text(row.get("freigabe_am")))}.</p>'
+                if z == erkl.ST_FREIGEGEBEN else
+                ('<p style="margin:8px 0 0 0">Als Nächstes prüft ein Kollege deine Abrechnung und gibt sie frei.</p>' if s["zweite"] else ""))
+        ok_html = '<div class="alert alert-ok" style="margin-bottom:12px"><b>Danke, deine Erklärung ist gespeichert.</b> Eine Kopie als PDF kommt per Mail.</div>' if ok else ""
+        return (f'<div class="card"><div class="card-body">{kopf}{fehler_html}{ok_html}'
+                f'<div class="alert alert-ok"><b>✓ Unterschrieben</b> von {_bw_e(row.get("unterschrieben_name") or "")} am '
+                f'{_bw_e(bw.lokal_text(row.get("unterschrieben_am")))}.{frei}</div>'
+                f'<a href="/portal/{token}/erklaerung/pdf" target="_blank" class="btn btn-primary" '
+                f'style="width:100%;display:block;text-align:center">📄 Erklärung als PDF</a>{zurueck}</div></div>')
+    # Noch nicht möglich
+    if hind:
+        zusatz_link = (f'<a href="/portal/{token}/zusatz" class="btn btn-primary" style="width:100%;display:block;text-align:center;margin-top:10px">'
+                       f'Zusatzbelege ausfüllen</a>') if any("Zusatzbeleg" in h for h in hind) else ""
+        return (f'<div class="card"><div class="card-body">{kopf}{fehler_html}<div class="alert alert-warn">'
+                + "<br>".join(_bw_e(h) for h in hind) + f'</div>{zusatz_link}{zurueck}</div></div>')
+    # Hinweise zum Stand
+    hinweis = ""
+    if z == erkl.ST_ZURUECK:
+        hinweis = (f'<div class="alert alert-warn" style="margin-bottom:12px"><b>Zurückgeschickt von {_bw_e(row.get("zurueck_von") or "–")}:</b><br>'
+                   f'{_bw_e(row.get("zurueck_grund") or "")}<br><span style="font-size:12px">Bitte Angaben korrigieren bzw. Belege nachreichen, '
+                   f'dann hier neu unterschreiben.</span></div>')
+    elif z == "ungueltig":
+        hinweis = ('<div class="alert alert-warn" style="margin-bottom:12px"><b>Seit deiner Unterschrift hat sich etwas geändert:</b><ul style="margin:6px 0 0 18px">'
+                   + "".join(f"<li>{_bw_e(a)}</li>" for a in s["aenderungen"]) + '</ul>Bitte kurz prüfen und neu unterschreiben.</div>')
+    code_hinweis = (f'<div class="alert alert-ok" style="margin-bottom:12px">Du hast schon einen Code angefordert (an {_bw_e(code_an)}). '
+                    f'<a href="/portal/{token}/erklaerung/code"><b>Code jetzt eingeben →</b></a></div>') if code_an else ""
+    mit_code = erkl.mail_code_an(cfg)
+    test_hinweis = ('' if erkl.echtbetrieb(cfg) else
+                    '<div class="alert alert-warn" style="margin-bottom:12px;font-size:12px">Testbetrieb: Mails (auch der Code) gehen an die Test-Adresse, nicht an dich.</div>')
+    haken = "".join(f'<label class="bw-opt"><input type="checkbox" name="haken" value="{k}" required> {_erk_fett(t)}</label>' for k, t in erkl.HAKEN)
+    knopf = "Weiter: Code per Mail anfordern" if mit_code else "✓ Verbindlich unterschreiben"
+    form = f"""
+      <form method="post" action="/portal/{token}/erklaerung/unterschreiben" id="bw_best_form">
+        <h3 style="font-size:14px;margin:18px 0 6px 0">Meine Erklärung</h3>
+        {haken}
+        <div class="form-group" style="margin-top:10px"><label style="font-size:12px">Vollständiger Name als Bestätigung <span class="required">*</span></label>
+          <input type="text" name="name_eingabe" value="{_bw_e(name_wert or info["klarname"])}" autocomplete="off" placeholder="{_bw_e(info["klarname"])}"></div>
+        <div class="form-group"><label style="font-size:12px">Unterschrift (mit Finger oder Maus im Feld zeichnen) <span class="required">*</span></label>
+          <canvas id="bw_sig" class="bw-sig" width="600" height="200" data-pflicht="1"></canvas>
+          <div id="bw_sig_fehler" class="alert alert-err" style="display:none;margin:6px 0">Bitte im Feld unterschreiben.</div>
+          <button type="button" id="bw_sig_clear" class="btn btn-secondary btn-sm" style="margin:6px 0 4px 0;width:auto">Unterschrift löschen</button>
+          <input type="hidden" name="signatur" id="bw_sig_data"></div>
+        <p style="font-size:12px;color:var(--muted);margin:12px 0">{_bw_e(erkl.HINWEIS_SIGNATUR)}{" Zum Schluss bekommst du einen Code per Mail." if mit_code else ""}</p>
+        <button type="submit" class="btn btn-success" style="width:100%">{knopf}</button>
+      </form>{_BW_SIG_JS}"""
+    return (f'<div class="card"><div class="card-body">{kopf}{fehler_html}{hinweis}{code_hinweis}{test_hinweis}'
+            f'<p style="font-size:13px;margin:0 0 6px 0">Bitte kontrolliere, was du abgibst:</p>{_erk_zusammenfassung(roh)}'
+            f'<p style="font-size:12px;color:var(--muted);margin:8px 0 0 0">Stimmt etwas nicht? Dann <a href="/portal/{token}">zurück zur Reise</a>, '
+            f'ändern oder Beleg hochladen und danach hier unterschreiben.</p>{form}{zurueck}</div></div>')
+
+
+def _erk_code_seite(token: str, info: dict, fehler: str = "") -> str:
+    db = get_db()
+    try:
+        cfg = erkl.einstellungen_laden(db)
+        s = erkl.status_ermitteln(db, info["reise_code"], info["kuerzel"], cfg)
+        an = erkl.code_offen(s)
+    finally:
+        db.close()
+    fehler_html = f'<div class="alert alert-err" style="margin-bottom:14px">{_bw_e(fehler)}</div>' if fehler else ""
+    if not an:
+        return (f'<div class="card"><div class="card-body"><h1 class="page-title" style="margin:0 0 12px 0">✍ Code eingeben</h1>{fehler_html}'
+                f'<div class="alert alert-warn">Es läuft keine Unterschrift mehr (Code abgelaufen oder zu oft falsch eingegeben). '
+                f'Bitte unterschreibe noch einmal, du bekommst einen neuen Code.</div>'
+                f'<a href="/portal/{token}/erklaerung" class="btn btn-primary" style="width:100%;display:block;text-align:center">Neu unterschreiben</a></div></div>')
+    test = ('' if erkl.echtbetrieb(cfg) else '<div class="alert alert-warn" style="margin-bottom:12px;font-size:12px">Testbetrieb: Der Code liegt in der Test-Mailbox, nicht bei dir.</div>')
+    return (f'<div class="card"><div class="card-body"><h1 class="page-title" style="margin:0 0 12px 0">✍ Code eingeben</h1>{fehler_html}{test}'
+            f'<p style="font-size:14px;margin:0 0 12px 0">Wir haben dir einen 6-stelligen Code an <b>{_bw_e(an)}</b> geschickt. '
+            f'Er gilt {erkl.CODE_GUELTIG_MINUTEN} Minuten.</p>'
+            f'<form method="post" action="/portal/{token}/erklaerung/code">'
+            f'<div class="form-group"><label style="font-size:12px">Code aus der Mail</label>'
+            f'<input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="10" required autofocus '
+            f'style="font-size:22px;letter-spacing:6px;text-align:center"></div>'
+            f'<button type="submit" class="btn btn-success" style="width:100%">✓ Bestätigen und verbindlich unterschreiben</button></form>'
+            f'<a href="/portal/{token}/erklaerung" class="btn btn-secondary" style="width:100%;display:block;text-align:center;margin-top:10px">'
+            f'Neuen Code anfordern</a></div></div>')
+
+
+@app.get("/portal/{token}/erklaerung", response_class=HTMLResponse)
+def portal_erklaerung(token: str, ok: int = 0):
+    info = zugang_aus_token(token)
+    if not info:
+        return _bw_ungueltig()
+    return HTMLResponse(portal_shell("Abrechnung abgeben", f"{_BW_CSS}{_erk_portal_seite(token, info, ok=bool(ok))}"))
+
+
+@app.post("/portal/{token}/erklaerung/unterschreiben")
+async def portal_erklaerung_unterschreiben(token: str, request: Request):
+    info = zugang_aus_token(token)
+    if not info:
+        return _bw_ungueltig()
+    form = await request.form()
+    name_eingabe = (form.get("name_eingabe") or "").strip()
+    db = get_db()
+    try:
+        try:
+            erg = erkl.unterschrift_starten(db, info["reise_code"], info["kuerzel"], form.getlist("haken"), name_eingabe,
+                                            form.get("signatur") or None, _bw_client_ip(request), request.headers.get("user-agent", ""))
+        except ValueError as e:
+            db.rollback()
+            return HTMLResponse(portal_shell("Abrechnung abgeben",
+                f"{_BW_CSS}{_erk_portal_seite(token, info, fehler=str(e), name_wert=name_eingabe)}"), status_code=400)
+    except Exception as e:
+        try: db.rollback()
+        except Exception: pass
+        return HTMLResponse(portal_shell("Fehler",
+            '<div class="card"><div class="card-body"><p>Die Unterschrift konnte nicht gespeichert werden. Es wurde nichts verändert. '
+            'Bitte versuch es gleich noch einmal oder melde dich beim Organisator.</p>'
+            f'<p style="font-size:11px;color:#94a3b8">{_bw_e(e)}</p>'
+            f'<a href="/portal/{token}/erklaerung" class="btn btn-secondary">← Zurück</a></div></div>'), status_code=500)
+    finally:
+        db.close()
+    return RedirectResponse(f"/portal/{token}/erklaerung/code" if erg["stufe"] == "code" else f"/portal/{token}/erklaerung?ok=1", status_code=303)
+
+
+@app.get("/portal/{token}/erklaerung/code", response_class=HTMLResponse)
+def portal_erklaerung_code(token: str):
+    info = zugang_aus_token(token)
+    if not info:
+        return _bw_ungueltig()
+    return HTMLResponse(portal_shell("Code eingeben", _erk_code_seite(token, info)))
+
+
+@app.post("/portal/{token}/erklaerung/code")
+async def portal_erklaerung_code_pruefen(token: str, request: Request):
+    info = zugang_aus_token(token)
+    if not info:
+        return _bw_ungueltig()
+    form = await request.form()
+    db = get_db()
+    try:
+        try:
+            erkl.unterschrift_bestaetigen(db, info["reise_code"], info["kuerzel"], form.get("code") or "",
+                                          _bw_client_ip(request), request.headers.get("user-agent", ""))
+        except ValueError as e:
+            db.rollback()
+            return HTMLResponse(portal_shell("Code eingeben", _erk_code_seite(token, info, str(e))), status_code=400)
+    except Exception as e:
+        try: db.rollback()
+        except Exception: pass
+        return HTMLResponse(portal_shell("Fehler",
+            '<div class="card"><div class="card-body"><p>Die Unterschrift konnte nicht gespeichert werden. Es wurde nichts verändert. '
+            'Bitte versuch es gleich noch einmal oder melde dich beim Organisator.</p>'
+            f'<p style="font-size:11px;color:#94a3b8">{_bw_e(e)}</p>'
+            f'<a href="/portal/{token}/erklaerung/code" class="btn btn-secondary">← Zurück</a></div></div>'), status_code=500)
+    finally:
+        db.close()
+    return RedirectResponse(f"/portal/{token}/erklaerung?ok=1", status_code=303)
+
+
+def _erk_pdf_antwort(rcode: str, kuerzel: str):
+    from fastapi.responses import Response
+    db = get_db()
+    try:
+        cfg = erkl.einstellungen_laden(db)
+        s = erkl.status_ermitteln(db, rcode, kuerzel, cfg)
+        row = s["row"] or {}
+        if not row.get("unterschrieben_am") or s["zustand"] not in (erkl.ST_UNTERSCHRIEBEN, erkl.ST_FREIGEGEBEN, "freigabe_ungueltig"):
+            return HTMLResponse(portal_shell("Nicht gefunden", '<div class="card"><div class="card-body"><p>Es liegt keine gültige unterschriebene Erklärung vor.</p></div></div>'), status_code=404)
+        daten = erkl.pdf_bauen(db, rcode, kuerzel)
+    finally:
+        db.close()
+    return Response(content=daten, media_type="application/pdf",
+                    headers={"Content-Disposition": f'inline; filename="{erkl.pdf_name(rcode, kuerzel)}"'})
+
+
+@app.get("/portal/{token}/erklaerung/pdf")
+def portal_erklaerung_pdf(token: str):
+    info = zugang_aus_token(token)
+    if not info:
+        return _bw_ungueltig()
+    return _erk_pdf_antwort(info["reise_code"], info["kuerzel"])
+
+
+# ── Prüfer (Organisator): Karte auf der Reise-Seite, Freigabe, Rückgabe, Ausnahme ──
+def _erk_nur_org():
+    return HTMLResponse(shell("Kein Zugriff", '<div class="alert alert-err">Nur Organisatoren.</div>'), status_code=403)
+
+
+def _erk_fehlerseite(rcode: str, text: str, status: int = 400):
+    return HTMLResponse(shell("Nicht möglich", f'<div class="alert alert-err">{_bw_e(text)}</div>'
+                              f'<a href="/reise/{_bw_e(rcode)}#erklaerung" class="btn btn-secondary">← Zurück zur Reise</a>', "reisen"),
+                        status_code=status)
+
+
+def _erk_karte_fuer_reise(rcode: str, request: Request, ok_text: str = "") -> str:
+    try:
+        db = get_db()
+        try:
+            cfg = erkl.einstellungen_laden(db)
+            if not erkl.reise_aktiv(db, cfg, rcode):
+                return ""
+            personen = zb._reisende(db, rcode)
+            stand = [(p, erkl.status_ermitteln(db, rcode, p["kuerzel"], cfg, vermerken=True)) for p in personen]
+            prot = erkl.protokoll_laden(db, rcode)
+        finally:
+            db.close()
+    except Exception:
+        return ""
+    ich = request.session.get("kuerzel") or ""
+    echt = erkl.echtbetrieb(cfg)
+    zweite = erkl.zweite_pruefung(cfg)
+    modus = ('<span style="margin-left:8px;font-size:11px;background:#dcfce7;color:#166534;padding:2px 8px;border-radius:10px">Echtbetrieb</span>' if echt else
+             '<span style="margin-left:8px;font-size:11px;background:#fef3c7;color:#92400e;padding:2px 8px;border-radius:10px">'
+             'Testbetrieb: Mails gehen an die Test-Adresse</span>')
+    zeilen = ""
+    for p, s in stand:
+        z, row, k = s["zustand"], s["row"] or {}, p["kuerzel"]
+        basis = f"/reise/{_bw_e(rcode)}/erklaerung/{_bw_e(k)}"
+        teile = []
+        if s["aenderungen"]:
+            teile.append('<div style="font-size:12px;color:#991b1b;margin-top:4px">Geändert seit der '
+                         + ("Unterschrift" if z == "ungueltig" else "Freigabe") + ": " + _bw_e("; ".join(s["aenderungen"])) + "</div>")
+        if row.get("unterschrieben_am") and z in (erkl.ST_UNTERSCHRIEBEN, erkl.ST_FREIGEGEBEN, "freigabe_ungueltig"):
+            teile.append(f'<div style="font-size:12px;color:var(--muted);margin-top:4px">Unterschrieben {_bw_e(bw.lokal_text(row["unterschrieben_am"]))} · '
+                         f'{_bw_e(row.get("verfahren") or "")} · <a href="{basis}/pdf" target="_blank">PDF ansehen</a></div>')
+        if z == erkl.ST_FREIGEGEBEN:
+            teile.append(f'<div style="font-size:12px;color:var(--muted);margin-top:2px">Freigegeben von {_bw_e(row.get("freigabe_name") or "–")} '
+                         f'{_bw_e(bw.lokal_text(row.get("freigabe_am")))}{(" · Vermerk: " + _bw_e(row["freigabe_vermerk"])) if row.get("freigabe_vermerk") else ""}</div>')
+        if z == erkl.ST_ZURUECK:
+            teile.append(f'<div style="font-size:12px;color:#9a3412;margin-top:4px">Zurückgeschickt von {_bw_e(row.get("zurueck_von") or "–")}: {_bw_e(row.get("zurueck_grund") or "")}</div>')
+        if z == erkl.ST_VERZICHTET:
+            teile.append(f'<div style="font-size:12px;color:var(--muted);margin-top:4px">Ausnahme von {_bw_e(row.get("ausnahme_von") or "–")}: {_bw_e(row.get("ausnahme_grund") or "")}</div>')
+        aktionen = ""
+        if z in (erkl.ST_UNTERSCHRIEBEN, "freigabe_ungueltig"):
+            offene_b = [b["id"] for b in s["roh"]["belege"] if not b["geprueft"]]
+            if zweite and ich == k:
+                aktionen += '<div class="alert alert-warn" style="font-size:12px;margin:8px 0 0 0">Du bist selbst der Reisende. Die Freigabe muss ein anderer Organisator machen.</div>'
+            elif offene_b:
+                aktionen += ('<div class="alert alert-warn" style="font-size:12px;margin:8px 0 0 0">Freigabe erst möglich, wenn alle Belege geprüft sind (offen: '
+                             + _bw_e(", ".join(f"#{i}" for i in offene_b)) + ').</div>')
+            else:
+                aktionen += (f'<form method="post" action="{basis}/freigeben" class="bw-box">'
+                             f'<label class="bw-opt"><input type="checkbox" name="haken" value="1" required> {_bw_e(erkl.FREIGABE_TEXT)}</label>'
+                             f'<input type="text" name="vermerk" maxlength="500" placeholder="Vermerk (optional)" style="margin:6px 0;width:100%">'
+                             f'<button class="btn btn-success btn-sm" type="submit">✓ Freigeben</button></form>')
+        if z in (erkl.ST_UNTERSCHRIEBEN, erkl.ST_FREIGEGEBEN, "ungueltig", "freigabe_ungueltig"):
+            aktionen += (f'<form method="post" action="{basis}/zurueck" style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">'
+                         f'<input type="text" name="grund" required minlength="5" maxlength="500" placeholder="Grund für die Rückgabe (Pflicht)" style="flex:1;min-width:200px;font-size:12px">'
+                         f'<button class="btn btn-secondary btn-sm" type="submit">↩ Zurückschicken</button></form>')
+        if z in (erkl.ST_OFFEN, erkl.ST_ZURUECK, "ungueltig"):
+            aktionen += (f'<form method="post" action="{basis}/ausnahme" style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">'
+                         f'<input type="text" name="grund" required minlength="5" maxlength="300" placeholder="Ausnahme: Erklärung entfällt, weil … (Pflicht)" style="flex:1;min-width:200px;font-size:12px">'
+                         f'<button class="btn btn-secondary btn-sm" type="submit">Erklärung entfällt</button></form>')
+        if z == erkl.ST_VERZICHTET:
+            aktionen += (f'<form method="post" action="{basis}/ausnahme" style="margin-top:8px"><input type="hidden" name="aufheben" value="1">'
+                         f'<button class="btn btn-secondary btn-sm" type="submit">Ausnahme aufheben</button></form>')
+        zeilen += (f'<div style="padding:12px 0;border-top:1px solid var(--border)"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
+                   f'<b>{_bw_e(p["klarname"])}</b> {_erk_badge(z, zweite)}</div>{"".join(teile)}{aktionen}</div>')
+    protokoll_html = ""
+    if prot:
+        pz = "".join(f'<tr><td style="white-space:nowrap">{_bw_e(_zb_zeit(x["zeit"]))}</td><td>{_bw_e(x["kuerzel"] or "–")}</td><td>{_bw_e(x["ereignis"])}</td>'
+                      f'<td>{_bw_e(x["akteur"])}</td><td style="font-size:12px">{_bw_e(x["details"])}</td></tr>' for x in prot)
+        protokoll_html = (f'<details style="margin-top:10px"><summary style="cursor:pointer;font-size:13px">Protokoll ({len(prot)} Einträge)</summary>'
+                          f'<div class="table-wrap"><table style="font-size:12px"><thead><tr><th>Zeit</th><th>Reisender</th><th>Ereignis</th><th>Wer</th><th>Einzelheiten</th></tr></thead>'
+                          f'<tbody>{pz}</tbody></table></div></details>')
+    offen_n = len([1 for _, s in stand if s["zustand"] in (erkl.ST_OFFEN, erkl.ST_ZURUECK, "ungueltig")])
+    senden = (f'<form method="post" action="/reise/{_bw_e(rcode)}/erklaerung/senden" style="margin-top:10px">'
+              f'<button class="btn btn-secondary btn-sm" type="submit">✉ Jetzt zur Abgabe auffordern ({offen_n})</button></form>') if offen_n else ""
+    ok_html = f'<div class="alert alert-ok" style="margin:0 0 10px 0">{_bw_e(ok_text)}</div>' if ok_text else ""
+    sperre = erkl.sperrtext(erkl.offene_fuer_reise(rcode))
+    sperre_html = f'<div class="alert alert-warn" style="margin:0 0 6px 0;font-size:13px">{_bw_e(sperre)}</div>' if sperre else \
+        '<div class="alert alert-ok" style="margin:0 0 6px 0;font-size:13px">✓ Erklärung und Freigabe liegen für alle Reisenden vor.</div>'
+    return f"""{_BW_CSS}<div class="card" id="erklaerung" style="margin-bottom:16px">
+      <div class="card-header"><span class="card-title">✍ Erklärung des Reisenden und Freigabe{modus}</span></div>
+      <div class="card-body">{ok_html}{sperre_html}{zeilen}{senden}{protokoll_html}
+        <div style="margin-top:10px"><a href="/einstellungen/erklaerung" style="font-size:12px">Einstellungen</a></div>
+      </div></div>"""
+
+
+@app.post("/reise/{code}/erklaerung/senden", response_class=HTMLResponse)
+def reise_erklaerung_senden(code: str, request: Request):
+    if not ist_organisator(request):
+        return _erk_nur_org()
+    rcode = code.upper()
+    erg = erkl.lauf(rcode, sofort=True)
+    zeilen = "".join(f"<li>an {_bw_e(m['an'])}</li>" for m in erg["mails"])
+    fehler = "".join(f"<li>{_bw_e(f)}</li>" for f in erg["fehler"])
+    inhalt = (f'<h1 class="page-title">✉ Abrechnung anfordern {_bw_e(rcode)}</h1>'
+              + (f'<div class="alert alert-ok"><b>{erg["gesendet"]} Mail{"s" if erg["gesendet"] != 1 else ""} gesendet.</b>'
+                 f'<ul style="margin:6px 0 0 18px">{zeilen}</ul></div>' if erg["gesendet"] else
+                 '<div class="alert alert-warn">Es wurde keine Mail gesendet (nichts offen, Zusatzbelege fehlen noch oder die Funktion ist für diese Reise nicht aktiv).</div>')
+              + (f'<div class="alert alert-err"><b>Fehler:</b><ul style="margin:6px 0 0 18px">{fehler}</ul></div>' if fehler else "")
+              + f'<a href="/reise/{_bw_e(rcode)}#erklaerung" class="btn btn-primary">← Zurück zur Reise</a>')
+    return HTMLResponse(shell("Abrechnung anfordern", inhalt, "reisen"), status_code=502 if erg["fehler"] and not erg["gesendet"] else 200)
+
+
+def _erk_pruefer(request: Request) -> tuple:
+    kuerzel = request.session.get("kuerzel") or "?"
+    db = get_db()
+    try:
+        cur = db.cursor()
+        cur.execute(f"SELECT klarname FROM mitarbeiter WHERE kuerzel={ph()}", (kuerzel,))
+        r = cur.fetchone(); cur.close()
+    finally:
+        db.close()
+    name = (r[0] if isinstance(r, tuple) else r["klarname"]) if r else kuerzel
+    return kuerzel, name
+
+
+@app.post("/reise/{code}/erklaerung/{kuerzel}/freigeben")
+async def reise_erklaerung_freigeben(code: str, kuerzel: str, request: Request):
+    if not ist_organisator(request):
+        return _erk_nur_org()
+    rcode = code.upper()
+    form = await request.form()
+    pk, pn = _erk_pruefer(request)
+    db = get_db()
+    try:
+        try:
+            s = erkl.status_ermitteln(db, rcode, kuerzel)
+            offene_b = [b["id"] for b in s["roh"]["belege"] if not b["geprueft"]]
+            erkl.freigeben(db, rcode, kuerzel, pk, pn, bool(form.get("haken")), form.get("vermerk") or "", offene_b, _bw_client_ip(request))
+        except ValueError as e:
+            db.rollback()
+            return _erk_fehlerseite(rcode, str(e))
+    finally:
+        db.close()
+    return RedirectResponse(f"/reise/{rcode}#erklaerung", status_code=303)
+
+
+@app.post("/reise/{code}/erklaerung/{kuerzel}/zurueck")
+async def reise_erklaerung_zurueck(code: str, kuerzel: str, request: Request):
+    if not ist_organisator(request):
+        return _erk_nur_org()
+    rcode = code.upper()
+    form = await request.form()
+    pk, pn = _erk_pruefer(request)
+    db = get_db()
+    try:
+        try:
+            erkl.zurueckgeben(db, rcode, kuerzel, pk, pn, form.get("grund") or "", _bw_client_ip(request))
+        except ValueError as e:
+            db.rollback()
+            return _erk_fehlerseite(rcode, str(e))
+    finally:
+        db.close()
+    return RedirectResponse(f"/reise/{rcode}#erklaerung", status_code=303)
+
+
+@app.post("/reise/{code}/erklaerung/{kuerzel}/ausnahme")
+async def reise_erklaerung_ausnahme(code: str, kuerzel: str, request: Request):
+    if not ist_organisator(request):
+        return _erk_nur_org()
+    rcode = code.upper()
+    form = await request.form()
+    pk, pn = _erk_pruefer(request)
+    db = get_db()
+    try:
+        try:
+            erkl.ausnahme_setzen(db, rcode, kuerzel, form.get("grund") or "", pn, aufheben=bool(form.get("aufheben")), ip=_bw_client_ip(request))
+        except ValueError as e:
+            db.rollback()
+            return _erk_fehlerseite(rcode, str(e))
+    finally:
+        db.close()
+    return RedirectResponse(f"/reise/{rcode}#erklaerung", status_code=303)
+
+
+@app.get("/reise/{code}/erklaerung/{kuerzel}/pdf")
+def reise_erklaerung_pdf(code: str, kuerzel: str, request: Request):
+    if not ist_organisator(request):
+        return _erk_nur_org()
+    return _erk_pdf_antwort(code.upper(), kuerzel)
+
+
+def _erk_einstellungen_seite(cfg: dict, ok: str = "", fehler: list | None = None, test_adresse: str = "") -> str:
+    fehler_html = ('<div class="alert alert-err" style="margin-bottom:14px"><b>Bitte prüfen:</b><ul style="margin:6px 0 0 18px">'
+                   + "".join(f"<li>{_bw_e(f)}</li>" for f in fehler) + "</ul></div>") if fehler else ""
+    ok_html = ('<div class="alert alert-ok" style="margin-bottom:14px">' +
+               ("Scharf geschaltet: Echtbetrieb für alle Reisen mit Rückkehr ab %s." % _bw_e(bw.datum_de(cfg.get(erkl.S_AB, ""))) if ok == "scharf"
+                else "Gespeichert.") + '</div>') if ok else ""
+    echt = cfg.get(erkl.S_ECHT) == "1"
+    zw = cfg.get(erkl.S_ZWEITE, "1") == "1"
+    cd = cfg.get(erkl.S_CODE, "1") == "1"
+    inhalt = f"""<h1 class="page-title">✍ Erklärung und Freigabe</h1>
+    {ok_html}{fehler_html}
+    <div class="card"><div class="card-body">
+      <p style="font-size:13px;margin:0 0 14px 0">Nach dem Reiseende bestätigt jeder Reisende seine Abrechnung mit gezeichneter Unterschrift
+        (und Mail-Code). Danach prüft ein anderer Organisator und gibt frei. Erst dann darf die Reise an Habel gehen.
+        Ändert sich danach etwas an den Angaben, werden Unterschrift bzw. Freigabe ungültig.</p>
+      <form method="post" action="/einstellungen/erklaerung/speichern">
+        <div class="form-group"><label>Gilt für diese Reisen</label>
+          <input type="text" name="{erkl.S_REISEN}" value="{_bw_e(cfg.get(erkl.S_REISEN, ""))}" style="max-width:360px" placeholder="26-030">
+          <div class="form-hint">Reisecodes mit Komma getrennt (z. B. 26-030, 26-031). Alle Reisen: * (Stern). Leer = aus.</div></div>
+        <div class="form-group"><label>Gilt für Reisen mit Rückkehr ab</label>
+          <input type="date" name="{erkl.S_AB}" value="{_bw_e(cfg.get(erkl.S_AB, ""))}" style="max-width:200px">
+          <div class="form-hint">Ältere Reisen bleiben unberührt. Leer = alle Reisen aus der Liste oben.</div></div>
+        <div class="form-group"><label>Betrieb</label>
+          <label class="bw-opt"><input type="radio" name="{erkl.S_ECHT}" value="0"{"" if echt else " checked"}>
+            Testbetrieb: alle Mails gehen an die Test-Adresse (nicht an die Reisenden); Unterschrift ist jederzeit möglich</label>
+          <label class="bw-opt"><input type="radio" name="{erkl.S_ECHT}" value="1"{" checked" if echt else ""}>
+            Echtbetrieb: Mails gehen an die Reisenden; Unterschrift erst nach Reiseende</label></div>
+        <div class="form-group"><label>Test-Adresse</label>
+          <input type="email" name="{erkl.S_TESTMAIL}" value="{_bw_e(cfg.get(erkl.S_TESTMAIL, ""))}" style="max-width:360px" placeholder="{_bw_e(test_adresse or "E-Mail-Adresse")}">
+          <div class="form-hint">Leer = die Test-Adresse der Zusatzbelege{(" (jetzt: " + _bw_e(test_adresse) + ")") if test_adresse else " (nicht gefunden – bitte hier eintragen)"}.</div></div>
+        <div class="form-group"><label>Zweite Prüfung (Vier-Augen-Prinzip)</label>
+          <label class="bw-opt"><input type="radio" name="{erkl.S_ZWEITE}" value="1"{" checked" if zw else ""}>
+            Ja: ein anderer Organisator gibt die Abrechnung frei (empfohlen)</label>
+          <label class="bw-opt"><input type="radio" name="{erkl.S_ZWEITE}" value="0"{"" if zw else " checked"}>
+            Nein: die Unterschrift des Reisenden genügt</label></div>
+        <div class="form-group"><label>Nachweis der Unterschrift</label>
+          <label class="bw-opt"><input type="radio" name="{erkl.S_CODE}" value="1"{" checked" if cd else ""}>
+            Gezeichnete Unterschrift und Code per Mail (empfohlen)</label>
+          <label class="bw-opt"><input type="radio" name="{erkl.S_CODE}" value="0"{"" if cd else " checked"}>
+            Nur gezeichnete Unterschrift</label></div>
+        <button class="btn btn-primary" type="submit">Speichern</button>
+        <a href="/einstellungen" class="btn btn-secondary">Zurück</a>
+      </form>
+      <hr style="margin:20px 0;border:none;border-top:1px solid var(--border)">
+      <form method="post" action="/einstellungen/erklaerung/scharf"
+            onsubmit="return confirm('Jetzt scharf schalten? Ab sofort gilt die Erklärung für alle Reisen, die ab heute zurückkehren, und die Mails gehen an die Reisenden.');">
+        <b>Scharf schalten</b>
+        <p style="font-size:12px;color:var(--muted);margin:4px 0 8px 0">Setzt auf einmal: alle Reisen, Echtbetrieb (Mails an die Reisenden) und den Stichtag auf heute
+          (Reisen, die vorher zurückgekehrt sind, bleiben unberührt). Test-Adresse und die beiden Schalter oben bleiben unverändert.</p>
+        <button class="btn btn-primary" type="submit">Jetzt scharf schalten</button>
+      </form></div></div>"""
+    return shell("Erklärung und Freigabe", f"{_BW_CSS}{inhalt}", "einstellungen")
+
+
+@app.get("/einstellungen/erklaerung", response_class=HTMLResponse)
+def erklaerung_einstellungen(request: Request, ok: str = ""):
+    if not ist_organisator(request):
+        return _erk_nur_org()
+    db = get_db()
+    try:
+        cfg = erkl.einstellungen_laden(db)
+        test_adresse = erkl.test_empfaenger(db, cfg)
+    finally:
+        db.close()
+    return HTMLResponse(_erk_einstellungen_seite(cfg, ok=ok, test_adresse=test_adresse))
+
+
+@app.post("/einstellungen/erklaerung/speichern", response_class=HTMLResponse)
+async def erklaerung_einstellungen_speichern(request: Request):
+    if not ist_organisator(request):
+        return _erk_nur_org()
+    form = await request.form()
+    werte, fehler = erkl.einstellungen_pruefen(form)
+    if fehler:
+        return HTMLResponse(_erk_einstellungen_seite(werte, fehler=fehler), status_code=400)
+    erkl.einstellungen_speichern(werte)
+    return RedirectResponse("/einstellungen/erklaerung?ok=1", status_code=303)
+
+
+@app.post("/einstellungen/erklaerung/scharf")
+def erklaerung_scharf_schalten(request: Request):
+    if not ist_organisator(request):
+        return _erk_nur_org()
+    erkl.scharf_schalten()
+    return RedirectResponse("/einstellungen/erklaerung?ok=scharf", status_code=303)
 
 
 @app.get("/portal/{token}/bewirtung/neu", response_class=HTMLResponse)
@@ -14996,6 +15614,8 @@ def einstellungen_uebersicht(request: Request):
          "einstellen.", "/einstellungen/zuschlaege"),
         ("🍽", "Zusatzbelege Verpflegung", "Unterschriebener Zusatzbeleg (Anwesende, Anlass) zu jedem Restaurantbeleg: "
          "für welche Reisen, Testbetrieb oder Echtbetrieb, Test-Adresse.", "/einstellungen/zusatzbeleg"),
+        ("✍", "Erklärung und Freigabe", "Unterschrift des Reisenden unter die Abrechnung (gezeichnet, mit Mail-Code) und Freigabe durch einen "
+         "zweiten Organisator, bevor die Reise an Habel geht.", "/einstellungen/erklaerung"),
         ("📎", "Reise-PDFs", "PDF-Dokumente, die in jede Reisemappe gehören (z. B. Kopie der Krankenversicherung) – "
          "für alle Mitarbeiter oder nur für einen.", "/einstellungen/reise-pdfs"),
         ("🔧", "Mail-Diagnose", "Prüft den Mail-Postausgang Schritt für Schritt (es wird keine Mail gesendet).",

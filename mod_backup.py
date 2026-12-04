@@ -33,6 +33,7 @@ TABELLEN = [
     "flug_status", "alert_konfiguration", "reise_zugang", "vma_saetze",
     "bewirtungen", "bargeld_buchungen", "kalender_versand", "app_einstellungen",
     "reise_pdfs", "a1_befreiung", "bewirtung_anforderungen",
+    "reise_erklaerung", "reise_erklaerung_protokoll", "kilometer_fahrten",
 ]
 
 BACKUP_PREFIX = "backups/"
