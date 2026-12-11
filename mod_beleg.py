@@ -873,6 +873,12 @@ WICHTIG bei "belegart" (niemals leer lassen):
 - "Sonstiges" NUR, wenn das Dokument keinen bezahlten Betrag enthält und weder Buchung
   noch Änderung ist.
 
+WICHTIG bei Flügen: "buchungscode" ist der Buchungscode der Airline (PNR, meist 6 Zeichen, z. B. "X7K2QP",
+bei Reisebüros auch die Vorgangsnummer). "ticketnummer" ist die E-Ticket-Nummer (13 Ziffern, oft mit Bindestrich, z. B.
+"220-1234567890"; steht als "Ticketnummer", "Ticket number", "E-Ticket", "Ticket-Nr." oder "Ticketnr."). NICHT verwechseln mit
+Buchungscode, Rechnungsnummer, Kundennummer, Vielfliegernummer oder Kartennummer. Stehen mehrere Reisende auf dem Dokument,
+übernimm nur die Ticketnummer des Reisenden aus "reisender". Steht keine Ticketnummer auf dem Dokument, ist sie null – nie erfinden.
+
 Pflichtfelder: belegdatum, transportart, anbieter, betrag_brutto, waehrung, event_datum_von
 Setze pflichtfelder_ok=false und liste fehlende_pflichtfelder wenn ein Pflichtfeld null ist.
 
@@ -885,6 +891,7 @@ JSON-Format:
   "anbieter": "Name des Anbieters",
   "rechnungsnummer": "Rechnungs- oder Belegnummer",
   "buchungscode": "PNR oder Bestaetigungsnummer",
+  "ticketnummer": "nur bei Flug: E-Ticket-Nummer des Reisenden (13 Ziffern, z.B. 220-1234567890), sonst null",
   "reisender": "Vollstaendiger Name des Reisenden",
   "land_beleg": "ISO-Laendercode z.B. DE, FR, US",
   "betrag_brutto": 107.20,

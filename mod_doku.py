@@ -22,7 +22,7 @@ import re
 from html import escape as _esc
 
 # Für diese App-Version wurde das Handbuch zuletzt inhaltlich geprüft.
-DOKU_GEPRUEFT_FUER = "3.82"
+DOKU_GEPRUEFT_FUER = "3.83"
 
 TEILE = {
     "A": "Teil A – Anleitung für Reisende",
@@ -918,6 +918,7 @@ KAPITEL = [
             "**Montage über mehrere Tage** geht als **eine Terminserie** in einer Mail raus (mit Ausnahmen für abweichende Tage). Serien laufen in Berliner Zeit, damit die Uhrzeit über die Zeitumstellung gleich bleibt. Siehe Kapitel „Flug, Bahn und Termine“.",
             "**Hotels:** Ein ganztägiger Eintrag vom Check-in- bis zum Check-out-Tag (blockiert keine Zeit). Im Feld „Ort“ stehen Hotelname und Adresse, damit sich daraus direkt Google Maps oder die Karten-App öffnen lässt; im Text stehen außerdem Check-in/-out-Zeit (fehlt sie im Beleg: 16:00 bzw. 10:00 als Standardzeit), Nächte, Buchungscode und ein Karten-Link. Mehrere Belege zum selben Aufenthalt (Buchungsbestätigung und Rechnung) ergeben **einen** Eintrag. Ohne Check-in-Datum im Beleg gibt es keinen Eintrag (Hinweis unter „Nicht berücksichtigt“).",
             "Für **bereits vergangene** Termine und beendete Hotelaufenthalte werden keine Einladungen mehr gesendet. Sie bleiben „noch nicht gesendet“. Auch bereits gesendete Einträge werden nicht mehr aktualisiert, sobald sie zu Ende sind (gelandet, ausgecheckt).",
+            "**Buchungscode und Ticketnummer:** Im Text eines Flugs (und einer Bahnfahrt) stehen „Buchungscode“ und, wenn auf dem Beleg vorhanden, „Ticketnummer“ (E-Ticket, nur Flug); im Hotel-Eintrag der Buchungscode. Sie stehen in neuen Einladungen und in jeder Aktualisierung. Kommen sie bei einem **bereits gesendeten** Eintrag nur dazu, geht deswegen **keine Mail** raus. Ändert sich ein vorhandener Wert, geht eine Aktualisierung raus. Die KI liest die Ticketnummer aus dem Beleg (nie erfunden); steht sie auf einem anderen Beleg derselben Buchung (z. B. Zahlungsbeleg), wird sie von dort übernommen. Fehlt sie, kann der Organisator sie unter **Beleg-Daten nachtragen** (Feld „Ticketnummer (Flug)“) eintragen.",
             "**Titel:** Jeder Eintrag beginnt mit dem Reisekürzel, z. B. „26-004 · ✈ VB 1379 Cancún → Mexico City“. So lassen sich alle Einträge einer Reise im Kalender finden.",
             "**Aktualisierung nur bei echter Änderung:** Eine Aktualisierung geht nur raus, wenn sich für die Kollegen etwas geändert hat (Zeit, Ort, Titel, Sitzplatz, Terminal/Gleis, Adresse, Ansprechpartner …). Ändert sich nur ein Textbaustein, die Reisenummer vor dem Titel, die Erinnerungszeit oder ein Leerzeichen (z. B. nach einem App-Update), wird der Stand still nachgezogen – ohne Mail. Die Kalenderseite der Reise zeigt dann „Ohne Mail nachgeführt“. Wird aus einem Flug ein Zug (oder umgekehrt), wird der bestehende Eintrag aktualisiert und nicht abgesagt.",
             "**Was hat sich geändert?** Der Betreff nennt die Änderung kurz, z. B. „Aktualisiert (Abflug, Sitzplatz): 26-004 · ✈ …“. Die Mail listet unter „Was sich geändert hat“ jede Änderung mit alt → neu (z. B. „Abflug: 18.11.2026, 06:20 → 18.11.2026, 07:05“), und oben im Kalendereintrag steht „ÄNDERUNG vom … Uhr“ mit derselben Liste. Der Hinweis bleibt bis zur nächsten Änderung im Eintrag stehen.",

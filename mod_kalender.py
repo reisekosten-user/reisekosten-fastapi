@@ -368,11 +368,41 @@ def _zusatz(wert, art) -> str:
     return ("Terminal " if art == "Flug" else "Gleis ") + w
 
 
+def _wert(x) -> str:
+    """Ein Textfeld aus den KI-Daten: Listen werden zu „a, b“, Leerraum wird eingeebnet."""
+    if isinstance(x, (list, tuple)):
+        x = ", ".join(str(i).strip() for i in x if str(i or "").strip())
+    return " ".join(str(x or "").split())
+
+
+def echter_buchungscode(spalte, ki_json=None) -> str:
+    """Buchungscode für den Kalender: der Wert im Beleg (so wie er gepflegt wurde), sonst der aus den KI-Daten.
+    Eine interne Mail-Kennung („MAIL:…“) ist kein Buchungscode."""
+    c = _wert(spalte)
+    if c and not c.upper().startswith("MAIL:"):
+        return c
+    try:
+        c2 = _wert((json.loads(ki_json or "{}") or {}).get("buchungscode"))
+    except Exception:
+        c2 = ""
+    return "" if c2.upper().startswith("MAIL:") else c2
+
+
+def _code_schluessel(code) -> str:
+    return re.sub(r"[^A-Z0-9]", "", str(code or "").upper())
+
+
+def _name_schluessel(name) -> str:
+    return " ".join(sorted(_namens_tokens(name)))
+
+
 def _segment_ereignisse(beleg: dict, ankuenfte: list, probleme: list) -> list:
     try:
         ki = json.loads(beleg.get("ki_json") or "{}")
     except Exception:
         return []
+    code = echter_buchungscode(beleg.get("buchungscode"), beleg.get("ki_json"))
+    ticket = _wert(ki.get("ticketnummer"))
     reisender = beleg.get("reisender") or ki.get("reisender") or ""
     out = []
     for idx, s in enumerate(ki.get("segmente") or []):
@@ -421,6 +451,7 @@ def _segment_ereignisse(beleg: dict, ankuenfte: list, probleme: list) -> list:
             "naiv_ab": naiv_ab, "naiv_an": naiv_an, "utc_ab": utc_ab, "utc_an": utc_an,
             "zeit_geschaetzt": bool(g1 or (an_bekannt and g2)),
             "reisender": reisender, "beleg_id": beleg.get("id"), "ganztag": False,
+            "buchungscode": code, "ticketnummer": ticket,
         })
     return out
 
@@ -470,14 +501,14 @@ def _hotel_ereignisse(hotels: list, probleme: list) -> list:
             pass
         bis_bekannt = bool(d_out and d_out >= d_in)
         ort_text = _hotel_ort(name, h.get("hotel_adresse"), h.get("event_ort_von"))
-        code = str(h.get("buchungscode") or "").strip()
+        code = echter_buchungscode(h.get("buchungscode"), h.get("ki_json"))
         out.append({
             "schluessel": "hotel|%s" % d_in.isoformat(), "art": "Hotel", "nummer": name, "name": name,
             "adresse": str(h.get("hotel_adresse") or "").strip(), "ort_text": ort_text,
             "karte": _karten_link(ort_text, h.get("hotel_lat"), h.get("hotel_lon")),
             "checkin_zeit": _uhrzeit(h.get("hotel_checkin_zeit")), "checkout_zeit": _uhrzeit(h.get("hotel_checkout_zeit")),
             "naechte": (int(h["hotel_naechte"]) if str(h.get("hotel_naechte") or "").isdigit() else None),
-            "buchungscode": "" if code.upper().startswith("MAIL:") else code,
+            "buchungscode": code,
             "datum": d_in, "bis": d_out if bis_bekannt else d_in, "bis_bekannt": bis_bekannt,
             "ganztag": True, "utc_ab": None, "utc_an": None, "naiv_ab": None, "naiv_an": None,
             "zeit_geschaetzt": False, "reisender": h.get("reisender") or "", "beleg_id": h.get("id"),
@@ -602,6 +633,10 @@ def _komponieren(ev: dict, reise: dict, klarname: str) -> dict:
              "Ankunft: %s%s" % (_lokal_text(ev["naiv_an"]), (" – " + ort_an) if ort_an else "")]
         if ev["sitz"]:
             z.append("Sitzplatz: " + ev["sitz"])
+        if ev.get("buchungscode"):
+            z.append("Buchungscode: " + ev["buchungscode"])
+        if ev.get("ticketnummer"):
+            z.append("Ticketnummer: " + ev["ticketnummer"])
         z.append("Reisender: " + (klarname or ev.get("reisender") or ""))
         z.append(reise_zeile)
         z.append("Alle Zeiten sind Ortszeit des jeweiligen Orts.")
@@ -817,16 +852,31 @@ def _lade_soll(cur, code: str) -> dict | None:
     if (_g(r, "status", 4) or "aktiv") != "aktiv":          # abgesagte/verschobene Reise: nichts mehr einladen,
         return {"reise": reise, "teilnehmer": teilnehmer, "soll": {}, "probleme": []}   # bestehende Einladungen werden abgesagt
     probleme, ankuenfte, ereignisse = [], [], []
-    cur.execute("SELECT id, transportart, anbieter, reisender, ki_json FROM belege "
+    cur.execute("SELECT id, transportart, anbieter, reisender, ki_json, buchungscode FROM belege "
                 "WHERE reise_code=" + P + " AND transportart IN ('Flug','Bahn') "
                 "AND aenderung_status IS NULL ORDER BY id", (code,))
-    for b in cur.fetchall():
-        beleg = {"id": _g(b, "id", 0), "transportart": _g(b, "transportart", 1), "anbieter": _g(b, "anbieter", 2),
-                 "reisender": _g(b, "reisender", 3), "ki_json": _g(b, "ki_json", 4)}
-        ereignisse += _segment_ereignisse(beleg, ankuenfte, probleme)
+    flug_belege = [{"id": _g(b, "id", 0), "transportart": _g(b, "transportart", 1), "anbieter": _g(b, "anbieter", 2),
+                    "reisender": _g(b, "reisender", 3), "ki_json": _g(b, "ki_json", 4),
+                    "buchungscode": _g(b, "buchungscode", 5)} for b in cur.fetchall()]
+    tickets = {}                                             # (Buchungscode, Reisender) -> Ticketnummer; auch aus Belegen ohne Segmente
+    for beleg in flug_belege:                                # (z. B. Zahlungsbeleg mit Ticketnummer zur Buchungsbestätigung)
+        try:
+            ki = json.loads(beleg["ki_json"] or "{}") or {}
+        except Exception:
+            ki = {}
+        t = _wert(ki.get("ticketnummer"))
+        c = _code_schluessel(echter_buchungscode(beleg["buchungscode"], beleg["ki_json"]))
+        n = _name_schluessel(beleg["reisender"] or ki.get("reisender"))
+        if t and c and n:
+            tickets.setdefault((c, n), t)
+    for beleg in flug_belege:
+        for ev in _segment_ereignisse(beleg, ankuenfte, probleme):
+            if not ev.get("ticketnummer") and ev.get("buchungscode"):
+                ev["ticketnummer"] = tickets.get((_code_schluessel(ev["buchungscode"]), _name_schluessel(ev["reisender"])), "")
+            ereignisse.append(ev)
     hotel_spalten = ("id", "reisender", "anbieter", "buchungscode", "hotel_name", "hotel_adresse", "hotel_lat", "hotel_lon",
                      "hotel_checkin_datum", "hotel_checkin_zeit", "hotel_checkout_datum", "hotel_checkout_zeit",
-                     "hotel_naechte", "event_ort_von", "event_datum_von", "event_datum_bis")
+                     "hotel_naechte", "event_ort_von", "event_datum_von", "event_datum_bis", "ki_json")
     cur.execute("SELECT " + ", ".join(hotel_spalten) + " FROM belege WHERE reise_code=" + P +
                 " AND transportart='Hotel' AND aenderung_status IS NULL ORDER BY id", (code,))
     hotels = [{k: _g(h, k, i) for i, k in enumerate(hotel_spalten)} for h in cur.fetchall()]
@@ -862,7 +912,7 @@ def _lade_soll(cur, code: str) -> dict | None:
                 soll[(t["kuerzel"], ev["schluessel"])] = dict(ev)
             else:                                           # Dublette aus 2. Beleg: Lücken füllen
                 for f in ("sitz", "ab_term", "an_term", "klasse", "gesellschaft", "name", "adresse", "ort_text", "karte",
-                          "checkin_zeit", "checkout_zeit", "naechte", "buchungscode"):
+                          "checkin_zeit", "checkout_zeit", "naechte", "buchungscode", "ticketnummer"):
                     if not alt.get(f) and ev.get(f):
                         alt[f] = ev[f]
     return {"reise": reise, "teilnehmer": teilnehmer, "soll": soll, "probleme": probleme}
@@ -913,6 +963,10 @@ def _uid(code: str, kuerzel: str, schluessel: str) -> str:
 # App-Update), ist das für die Kollegen keine Änderung des Termins – es geht dann keine Aktualisierung raus.
 _BAUSTEIN_ZEILEN = ("Reise:", "Alle Zeiten", "Bei Änderungen der Buchung", "Hinweis:", "Karte:",
                     "Teil der Terminserie")
+# v3.83: Buchungscode und Ticketnummer stehen in neuen Einladungen und in jeder Aktualisierung. Kommen sie bei einem bereits
+# gesendeten Eintrag nur dazu (z. B. nach einem App-Update oder weil die Nummer nachgetragen wurde), geht deswegen keine Mail raus.
+# Ändert sich ein vorhandener Wert, ist das dagegen eine Änderung.
+_NUR_NACHTRAG = ("Buchungscode", "Ticketnummer")
 _ZEILE_LABEL = re.compile(r"^([A-Za-zÄÖÜäöüß][^:\n]{0,24}):\s+(.+)$")
 
 
@@ -1036,6 +1090,8 @@ def aenderungen_ermitteln(alt: dict | None, neu: dict) -> list:
     rest_neu = []
     for b in offen:
         mb = _ZEILE_LABEL.match(b)
+        if mb and mb.group(1) in _NUR_NACHTRAG:
+            continue                                         # v3.83: nachgetragener Code ist allein keine Änderung (keine Mail)
         if mb:
             zeilen.append("%s: neu (%s)" % (mb.group(1), _kurz(mb.group(2))))
         else:

@@ -132,6 +132,12 @@ mod_doku.SESSION_QUELLE = SESSION_SECRET_HERKUNFT      # für die Prüfung der E
 # "zeit" = Datum und Uhrzeit der Auslieferung (Ortszeit), "aenderungen" = 2-3 kurze Zeilen
 # zur Vorgängerversion. APP_VERSION wird automatisch aus dem obersten Eintrag gelesen.
 VERSIONEN = [
+    {"version": "3.83", "zeit": "2026-12-11 08:30", "aenderungen": [
+        "Neu: Im Kalendereintrag eines Flugs (und einer Bahnfahrt) stehen jetzt Buchungscode und, wenn auf dem Beleg vorhanden, die Ticketnummer (E-Ticket). Beim Hotel stand der Buchungscode schon drin; er wird jetzt auch dann gefunden, wenn er nur in den ausgelesenen Daten steht.",
+        "Gilt für neue Buchungen und für Einträge, die ohnehin aktualisiert werden. Bereits versendete Einträge bekommen die Nummern nicht per Sammel-Aktualisierung: Kommen sie nur dazu, geht keine Mail raus. Ändert sich eine vorhandene Nummer, geht eine Aktualisierung raus.",
+        "Die KI liest die Ticketnummer jetzt aus Flugbelegen mit (nie erfunden). Steht sie auf einem anderen Beleg derselben Buchung (z. B. Zahlungsbeleg zur Buchungsbestätigung), wird sie von dort übernommen.",
+        "Beleg-Daten nachtragen: neues Feld „Ticketnummer (Flug)“; die Beleg-Seite zeigt die Ticketnummer an.",
+    ]},
     {"version": "3.82", "zeit": "2026-12-03 23:55", "aenderungen": [
         "Neu: Erklärung des Reisenden und Freigabe (Vier-Augen-Prinzip). Nach dem Reiseende bestätigt jeder Reisende im Portal seine Abrechnung: vier Aussagen, Name, gezeichnete Unterschrift und ein 6-stelliger Code per Mail. Danach gibt ein anderer Organisator auf der Reise-Seite frei oder schickt mit Begründung zurück.",
         "Ändert sich nach der Unterschrift etwas an Belegen, Reisetagen, Kilometern oder Zusatzbelegen, wird sie ungültig (Prüfsumme); Beträge, Prüfstatus und VMA gelten zusätzlich für die Freigabe. Jeder Schritt steht im Protokoll mit Zeit, Person und IP.",
@@ -729,6 +735,17 @@ def shell(title: str, content: str, page: str = "") -> str:
 </main>
 </body>
 </html>"""
+
+def _ticketnummer_aus_ki(ki_json_str) -> str:
+    """E-Ticket-Nummer aus den KI-Daten eines Flugbelegs (oder die nachgetragene), sonst leer."""
+    try:
+        t = (json.loads(ki_json_str or "{}") or {}).get("ticketnummer")
+    except Exception:
+        return ""
+    if isinstance(t, (list, tuple)):
+        t = ", ".join(str(i).strip() for i in t if str(i or "").strip())
+    return " ".join(str(t or "").split())
+
 
 def segmente_aus_ki_json(ki_json_str: str | None) -> list:
     """
@@ -1694,6 +1711,7 @@ def beleg_detail(bid: int, request: Request):
                 <dd>{ev_ort_von or "–"}{f" → {ev_ort_bis}" if ev_ort_bis else ""}</dd>
                 <dt style="color:var(--muted);font-size:12px">Buchungscode</dt>
                 <dd style="font-family:monospace">{buchungscode or "–"}</dd>
+                {f'<dt style="color:var(--muted);font-size:12px">Ticketnummer</dt><dd style="font-family:monospace">{_bw_e(_ticketnummer_aus_ki(ki_json_str))}</dd>' if _ticketnummer_aus_ki(ki_json_str) else ""}
                 <dt style="color:var(--muted);font-size:12px">Rechnungsnr.</dt>
                 <dd style="font-family:monospace">{rechnr or "–"}</dd>
                 {f'<dt style="color:var(--muted);font-size:12px">Betrag in Euro (geschätzt)</dt><dd style="font-weight:600;color:var(--green)">{float(betrag_eur):.2f} EUR</dd>' if betrag_eur else ('<dt style="color:var(--amber);font-size:12px">Betrag in Euro (geschätzt)</dt><dd style="color:var(--amber);font-size:12px">⚠ Kurs fehlt – bitte nachtragen</dd>' if waehrung and waehrung != "EUR" and betrag_brutto and zahlungsart != "DurchKunde" else "")}
@@ -1860,7 +1878,7 @@ def beleg_daten_bearbeiten_form(bid: int, request: Request):
         db = get_db(); cur = db.cursor()
         cur.execute(f"""SELECT transportart, transportart_freitext, anbieter, reisender, land_beleg,
                         belegdatum, event_datum_von, event_datum_bis, event_ort_von, event_ort_bis,
-                        buchungscode, rechnungsnummer, event_zeit
+                        buchungscode, rechnungsnummer, event_zeit, ki_json
                         FROM belege WHERE id={P}""", (bid,))
         r = cur.fetchone()
         cur.close(); db.close()
@@ -1876,6 +1894,7 @@ def beleg_daten_bearbeiten_form(bid: int, request: Request):
         ort_von_v = v(g("event_ort_von",8)); ort_bis_v = v(g("event_ort_bis",9))
         buchungscode_v = v(g("buchungscode",10)); rechnr_v = v(g("rechnungsnummer",11))
         event_zeit_v = v(g("event_zeit",12))
+        ticket_v = _bw_e(_ticketnummer_aus_ki(g("ki_json",13)))
 
         transportarten = ["Hotel","Flug","Bahn","Mietwagen","Taxi","Tanken","Verpflegung","Bewirtung","Visum","Sonstiges"]
         typ_opts = "".join(f'<option value="{t}"{" selected" if t==transportart_v else ""}>{t}</option>' for t in transportarten)
@@ -1939,6 +1958,11 @@ def beleg_daten_bearbeiten_form(bid: int, request: Request):
                   <input type="text" name="buchungscode" value="{buchungscode_v}">
                 </div>
                 <div class="form-group">
+                  <label>Ticketnummer (Flug)</label>
+                  <input type="text" name="ticketnummer" value="{ticket_v}" placeholder="z. B. 220-1234567890">
+                  <div class="form-hint">Kommt zusammen mit dem Buchungscode in den Kalendereintrag des Flugs.</div>
+                </div>
+                <div class="form-group">
                   <label>Rechnungsnummer</label>
                   <input type="text" name="rechnungsnummer" value="{rechnr_v}">
                 </div>
@@ -1978,10 +2002,24 @@ async def beleg_daten_bearbeiten(bid: int, request: Request):
     event_ort_bis = s("event_ort_bis")
     buchungscode = s("buchungscode")
     rechnungsnummer = s("rechnungsnummer")
+    ticketnummer = " ".join((form.get("ticketnummer") or "").split())
 
     try:
         P = ph()
         db = get_db(); cur = db.cursor()
+        cur.execute(f"SELECT ki_json FROM belege WHERE id={P}", (bid,))
+        _kr = cur.fetchone()
+        if _kr is not None:                      # Ticketnummer liegt in den KI-Daten (kein eigenes Feld nötig)
+            try:
+                _ki = json.loads((_kr["ki_json"] if hasattr(_kr, "keys") else _kr[0]) or "{}") or {}
+            except Exception:
+                _ki = {}
+            if _ticketnummer_aus_ki(json.dumps(_ki)) != ticketnummer:
+                if ticketnummer:
+                    _ki["ticketnummer"] = ticketnummer
+                else:
+                    _ki.pop("ticketnummer", None)
+                cur.execute(f"UPDATE belege SET ki_json={P} WHERE id={P}", (json.dumps(_ki, ensure_ascii=False), bid))
 
         # Bei Hotel-Belegen sind "Event"-Zeitraum und Check-in/Check-out
         # inhaltlich dasselbe (Aufenthaltszeitraum) – beim manuellen Nachtragen
