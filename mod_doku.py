@@ -22,7 +22,7 @@ import re
 from html import escape as _esc
 
 # Für diese App-Version wurde das Handbuch zuletzt inhaltlich geprüft.
-DOKU_GEPRUEFT_FUER = "3.83"
+DOKU_GEPRUEFT_FUER = "3.86"
 
 TEILE = {
     "A": "Teil A – Anleitung für Reisende",
@@ -79,7 +79,8 @@ UMGEBUNG = [
     ("SMTP_TIMEOUT", "Mail-Ausgang (SMTP)", "nein", "30",
      "Wartezeit in Sekunden beim Senden einer Mail (große Anhänge brauchen länger). Der Verbindungsaufbau wartet fest höchstens 15 Sekunden.", False),
     ("DMS_EMAIL_TO", "Habel-Übergabe", "Funktion", "",
-     "Empfängeradresse der DMS-Stelle (Habel). Ohne sie ist „An Habel“ gesperrt.", False),
+     "Empfängeradresse der DMS-Stelle (Habel), im Betrieb buchhaltung@herrhammer.de. Ohne sie ist „An Habel“ gesperrt. "
+     "Steht diese Adresse (oder buchhaltung@herrhammer.de) bei einer eingehenden Mail in An oder CC, gilt der Beleg als schon bei Habel.", False),
     ("HABEL_MAX_MB", "Habel-Übergabe", "nein", "15",
      "Größte erlaubte Habel-Mail in MB (Summe aller PDF-Anhänge). Base64 macht die Mail etwa ein Drittel größer.", False),
     ("PORTAL_TAGE_VORHER", "Reisenden-Portal", "nein", "5",
@@ -139,6 +140,7 @@ SEITEN = [
     ("/mitarbeiter/{kuerzel}/visum/{vid}/bearbeiten", "Visum ändern, Kopie ersetzen oder entfernen", "b-mitarbeiter"),
     ("/mitarbeiter/{kuerzel}/visum/{vid}/ansehen", "Kopie des Visums ansehen", "b-mitarbeiter"),
     ("/reisen", "Liste aller Reisen", "b-reise"),
+    ("/einstellungen/reisen-abschliessen", "Alte Reisen abschließen (Aufgaben und Warnungen ausblenden)", "b-reise"),
     ("/reisen/neu", "Neue Reise anlegen", "b-reise"),
     ("/reisen/naechster-code", "Hilfsadresse: nächster freier Reisecode (technisch)", "b-reise"),
     ("/reise/{code}", "Reise-Seite: Kennzahlen, Portal-Zugänge, Tagesverlauf und VMA", "b-reise"),
@@ -490,6 +492,18 @@ KAPITEL = [
         ("h3", "Die Reisenliste"),
         ("p", "Menü **Reisen** zeigt alle Reisen, die neueste Abreise zuerst. Ganz links steht der **Status** (Geplant, ● Aktiv, Abgeschlossen, Verschoben mit Link auf die neue Reise, Storniert), "
               "dann Code, Titel, Abreise, Rückkehr, Mitarbeiter und ein Haken, wenn für die Reise Länder eingetragen sind."),
+        ("p", "**Reisen suchen:** Über der Liste (und oben im Dashboard) wählen Sie einen **Mitarbeiter** und/oder einen **Reisezeitraum** (von, bis) und klicken **🔍 Reisen suchen**. "
+              "Es erscheinen alle Reisen, die den Zeitraum berühren, also auch solche, die davor beginnen oder danach enden. Beides ist frei kombinierbar. „zurücksetzen“ zeigt wieder alle Reisen."),
+        ("h3", "Reisen abschließen"),
+        ("p", "Eine **abgeschlossene** Reise (🔒) verschwindet aus den **Aufgaben und Warnungen**: Dashboard, Offene Aufgaben, Kreditkarten-Abgleich, Erinnerungen und Hinweise zu dieser Reise. "
+              "**Es wird nichts gelöscht.** Belege, Zeiten, VMA, Vorschuss und Abrechnung bleiben, und jede Reise lässt sich mit **🔓 Wieder öffnen** zurückholen."),
+        ("ul", [
+            "**Einzeln:** Auf der Reise-Seite **🔒 Reise abschließen**. Ist die Reise zu, steht dort ein Hinweis mit dem Knopf „Wieder öffnen“.",
+            "**Mehrere auf einmal:** **Einstellungen › Reisen abschließen.** Oben tragen Sie die Codes ein, die **offen bleiben** (z. B. `26-030, 26-041`), dann **Liste aktualisieren**. "
+            "Darunter stehen alle übrigen Reisen, die bis Ende 2026 zu Ende waren, mit Haken. Reisen, die noch laufen oder geplant sind, sind nicht vorgehakt. **Angehakte Reisen abschließen** erledigt den Rest.",
+            "**Reisen ab 2027** (Beginn oder Ende in 2027) werden nie angeboten und bleiben unberührt, ebenso ihre Belege.",
+            "Unten steht die Liste der bereits abgeschlossenen Reisen, jeweils mit **Wieder öffnen**.",
+        ]),
         ("h3", "Neue Reise"),
         ("p", "Menü **Reisen** › „Neue Reise“. Der **Reisecode** hat die Form `JJ-NNN` (z. B. 26-007). Das Jahr ist das Jahr der **Abreise**, "
               "die laufende Nummer zählt je Jahr hoch."),
@@ -591,6 +605,8 @@ KAPITEL = [
         ("h3", "1. Per E-Mail an das Reisekosten-Postfach"),
         ("ul", [
             "Der Reisecode (z. B. `26-007`) muss im Betreff oder Text stehen. Nur eine bestehende Reise gilt als Treffer.",
+            "**Buchhaltung in An oder CC:** Wird ein Beleg gleichzeitig an buchhaltung@herrhammer.de geschickt (An oder CC), liegt er schon im Habel-DMS und gilt sofort als „an Habel gesendet“. "
+            "Dasselbe gilt, wenn der Betreff mit dem Reisecode und „Habel“ beginnt (z. B. „26-030 Habel“).",
             "Abruf von Hand über **📬 Mails** (Menü, Dashboard oder Belegliste) **oder automatisch alle 5 Minuten** über den Cron (Teil C, „Automatische Aufgaben“). "
             "Es läuft immer nur ein Abruf; ein zweiter Klick während eines Laufs zeigt einen Hinweis. Der Abruf läuft im Hintergrund, die Seite bleibt bedienbar. "
             "Antwortet der Mailserver nicht, bricht der Abruf nach 30 Sekunden mit einer Fehlermeldung ab.",
@@ -647,6 +663,12 @@ KAPITEL = [
             "**✅ Prüfung & Übergabe an Habel:** Prüfvermerk eintragen und bestätigen. Danach steht dort „Geprüft von …“, und das Prüf-Deckblatt ist als PDF abrufbar. "
             "Darunter der **Habel-Stand der ganzen Reise**: Fortschrittsbalken („n von m Belegen geprüft“), noch offene Belege als Links und der Knopf zur Reise-Übergabe. "
             "Die Übergabe erfolgt für die ganze Reise. Einzelne Rechnungen und Quittungen lassen sich zusätzlich von Hand senden (Karte auf der Reise-Seite).",
+            "**Keine Selbstprüfung:** Ein Organisator prüft keinen Beleg, der auf ihn selbst lautet (Name am Beleg, Kreditkarte oder eigene Buchung). Statt des Knopfs steht ein Hinweis; "
+            "ein anderer Organisator prüft den Beleg (Vier-Augen-Prinzip). Ist kein Name am Beleg erkannt und die Reise hat nur einen Reisenden, gehört der Beleg ihm.",
+            "**Kreditkarte in Fremdwährung:** Ein solcher Beleg ist erst prüfbar, wenn der **Euro-Betrag laut Kartenabrechnung** nachgetragen ist (💰 Eurobetrag oder Einstellungen › Kreditkarten › Ausland). "
+            "Bis dahin steht an der Prüfung ein Hinweis, und der Beleg bleibt für Habel gesperrt. Beim Prüfen hält die App die Werte fest und hängt **hinter den Original-Beleg eine Prüfseite** "
+            "„Kreditkartenprüfung – Währungsumrechnung“: Prüfer, Datum, Betrag in Fremdwährung, Euro-Betrag, errechneter Kurs, Auslandsentgelt, Nebenkosten und Gesamtbetrag. "
+            "Ändern sich die Werte nach der Prüfung, meldet die Habel-Übergabe „erneut prüfen“.",
         ]),
         ("hinweis", "Von der App selbst erzeugte Belege (Bewirtungsbeleg, Vorschuss-, Rückgabequittung, Bargeldbeschaffung) lassen sich nicht neu analysieren oder anonymisieren "
                     "und brauchen keine Rechnungs-Pflichtfelder."),
@@ -893,6 +915,8 @@ KAPITEL = [
             ["Bargeld selbst beschafft", "Mitarbeiter im Portal", "Geldautomat, Wechselstube, Bank: Betrag und belasteter Euro-Betrag laut Auszug."],
             ["Rückgabe Bargeld", "Organisator", "Betrag und Abgabekurs von Hand. Der Mitarbeiter bestätigt zusätzlich."],
         ], [28, 22, 50]),
+        ("hinweis", "Ein Organisator, der selbst reist, erfasst, korrigiert oder bewertet **keinen eigenen Vorschuss und keine eigene Rückgabe**. Auf seiner Karte steht ein Hinweis; "
+                "das übernimmt ein anderer Organisator."),
         ("p", "Jede Buchung wird **bestätigt** (Haken, Name, Zeitstempel, optional Unterschrift, SHA-256-Prüfsumme) und danach **gesperrt**; Änderung nur als neue Version "
               "(Korrigieren). Nach dem Bestätigen entsteht ein PDF-Beleg und ein Belegdatensatz ohne Betrag (zählt nicht als Kosten). "
               "**In die Abrechnung zählen nur bestätigte Buchungen.**"),
@@ -1050,15 +1074,22 @@ KAPITEL = [
         ("hinweis", "Neue Werte gelten sofort für Abschluss und PDF aller Reisen, auch für bereits erfasste Zeiten. Die Zeiten selbst werden nicht verändert."),
     ]},
     {"id": "b-habel", "teil": "B", "titel": "Übergabe an Habel (DMS)", "bloecke": [
-        ("p", "Button **📤 An Habel** (Reise-Seite oder Abschluss). Es geht **eine E-Mail je Reise** an `DMS_EMAIL_TO`: die Reisekostenabrechnung und "
-              "**jeder Beleg als eigenes PDF** mit Prüf-Deckblatt."),
+        ("p", "Button **📤 An Habel** (Reise-Seite oder Abschluss). **Jeder Beleg geht in einer eigenen E-Mail** an `DMS_EMAIL_TO` (als PDF mit Prüf-Deckblatt). "
+              "Zuletzt folgt **eine Mail mit der Reisekostenabrechnung** und den Erklärungen der Reisenden. Der **Betreff beginnt mit dem Reisecode und „Habel“**, "
+              "z. B. „26-030 Habel – Rechnung Hotel Adler (Beleg Nr. 412)“."),
         ("ul", [
             "Übergeben werden die prüfpflichtigen Belegarten: Rechnung, Quittung, Bewirtungsbeleg, Vorschussquittung, Rückgabequittung, Bargeldbeschaffung.",
             "Die Seite zeigt vorab, welche Belege geprüft sind. **Senden ist gesperrt**, solange ein Beleg nicht geprüft ist oder das Original fehlt.",
-            "**Erneutes Senden** braucht einen Haken.",
-            "**Vorschau: Dateien der Mail:** zeigt Empfänger, Betreff, Text und alle Dateien zum Anklicken (Seiten, Größe) – ohne etwas zu senden. Funktioniert auch, solange noch nicht alles geprüft ist.",
-            "Größtes erlaubtes Mailvolumen: [[habel_max_mb]] MB (Summe aller PDF-Anhänge, Einstellung HABEL_MAX_MB).",
+            "**Nichts geht doppelt raus:** Jeder gesendete Beleg wird sofort vermerkt. Bei einem Fehler oder bei sehr vielen Belegen (der Versand läuft höchstens etwa eine Minute je Klick) "
+            "gehen beim **nächsten Klick auf „Jetzt an Habel senden“ nur die übrigen** Belege raus. Die Seite sagt, wie viele noch fehlen.",
+            "**Erneutes Senden** aller Belege und der Abrechnung braucht einen Haken.",
+            "**Vorschau:** zeigt jede Mail einzeln mit Empfänger, Betreff, Text und Dateien zum Anklicken (Seiten, Größe) – ohne etwas zu senden. Funktioniert auch, solange noch nicht alles geprüft ist.",
+            "Größtes erlaubtes Mailvolumen: [[habel_max_mb]] MB je Mail (Einstellung HABEL_MAX_MB).",
+            "**Kreditkartenbelege in Fremdwährung** gehen erst, wenn der Euro-Betrag nachgetragen und der Beleg danach geprüft ist (siehe „Beleg-Seite“).",
         ]),
+        ("hinweis", "**Schon bei Habel:** Belege, die per Mail eingehen und bei denen **buchhaltung@herrhammer.de in An oder CC** steht, oder deren Betreff mit „26-030 Habel“ "
+                    "(Reisecode und Habel) beginnt, liegen schon im Habel-DMS. Sie sind sofort als gesendet markiert und werden nicht noch einmal gesendet. "
+                    "Kommt ein von der App gesendetes Habel-PDF zurück, legt die App keinen neuen Beleg an."),
         ("p", "Am Beleg steht der Stand der ganzen Reise: Fortschritt der Prüfung, noch offene Belege und der Link zur Übergabe. Nach dem Senden steht dort „Mit der Reise an Habel gesendet am …“."),
         ("h3", "Einzelne Belege von Hand senden"),
         ("p", "Auf der **Reise-Seite** (unter dem Tagesverlauf) listet die Karte **📤 Belege einzeln an Habel senden** alle Rechnungen und Quittungen der Reise. "
@@ -1068,7 +1099,7 @@ KAPITEL = [
             "Nur **geprüfte** Belege mit gespeichertem Original. Sonst steht dort „erst prüfen“ oder „kein Original“.",
             "Vor dem Senden fragt der Browser nach. Ein schon gesendeter Beleg zeigt **Erneut einzeln senden** und fragt ausdrücklich nach.",
             "Der Einzelversand steht in der Karte und am Beleg („Einzeln an Habel gesendet am …“). Er zählt **nicht** als Reise-Übergabe: Der Stand „an Habel gesendet“ der Reise ändert sich nicht.",
-            "Die Übergabe der ganzen Reise enthält diese Belege trotzdem noch einmal.",
+            "Ein hier einzeln gesendeter Beleg geht bei der Übergabe der ganzen Reise noch einmal mit, weil dort alle Belege ohne Habel-Vermerk gesendet werden.",
         ]),
         ("p", "Fehlen zu einer Buchung noch Rechnungen oder Quittungen, zeigt die Übergabe-Seite einen **Hinweis** mit der Buchung und dem fehlenden Betrag. Er sperrt das Senden **nicht**."),
         ("p", "Auf dem **Dashboard** und unter **📋 Offene Aufgaben** erscheinen Reisen, die zur Übergabe bereit sind (zurückgekehrt, alle Belege geprüft, noch nicht gesendet). "

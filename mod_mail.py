@@ -653,6 +653,56 @@ def automatische_antwort(msg, betreff: str = "", body: str = "") -> str:
     return ""
 
 
+# ── Eingang: Beleg ist schon im Habel-DMS (v3.85) ─────────────────────────────────────────────────────────
+BUCHHALTUNG_ADRESSE = "buchhaltung@herrhammer.de"      # Postfach, das Habel das DMS füttert
+
+
+def buchhaltung_adressen() -> set:
+    """Adressen, die bedeuten: Der Beleg liegt schon im Habel-DMS (festes Postfach und die eingestellte DMS-Adresse)."""
+    return {a.strip().lower() for a in (BUCHHALTUNG_ADRESSE, DMS_EMAIL_TO) if a and a.strip()}
+
+
+def mail_an_buchhaltung(msg) -> bool:
+    """Steht die Buchhaltung bei dieser eingehenden Mail in An oder CC?"""
+    from email.utils import getaddresses
+    felder = []
+    for kopf in ("To", "Cc"):
+        felder += [decode_mime_header(x) for x in (msg.get_all(kopf) or [])]
+    adressen = {a.strip().lower() for _, a in getaddresses(felder) if a}
+    return bool(adressen & buchhaltung_adressen())
+
+
+def habel_kennung_im_betreff(betreff: str) -> bool:
+    """Betreff wie „26-030 Habel“: Der Beleg kommt aus bzw. liegt schon bei Habel."""
+    return bool(re.search(r"\b\d{2}-\d{3}\s*[-–:]?\s*Habel\b", betreff or "", re.I))
+
+
+def beleg_bei_habel_markieren(beleg_id: int) -> None:
+    """Setzt den Beleg auf „an Habel gesendet“ (falls noch nicht), ohne den früheren Zeitpunkt zu überschreiben."""
+    jetzt = "NOW()" if is_postgres() else "datetime('now')"
+    db = get_db(); cur = db.cursor()
+    try:
+        cur.execute(f"UPDATE belege SET dms_versendet_am={jetzt} WHERE id={ph()} AND dms_versendet_am IS NULL", (beleg_id,))
+        db.commit()
+    finally:
+        cur.close(); db.close()
+
+
+def eigene_beleg_nr_im_dateinamen(dateiname: str, reise_code: str | None) -> int | None:
+    """Unsere Habel-Dateien heißen …_Nr123.pdf. Kommt so eine Datei zurück, ist es ein Beleg, den wir selbst
+    gesendet haben: Nr. des vorhandenen Belegs derselben Reise (sonst None)."""
+    m = re.search(r"_Nr(\d+)\.pdf$", dateiname or "", re.I)
+    if not m or not reise_code:
+        return None
+    db = get_db(); cur = db.cursor()
+    try:
+        cur.execute(f"SELECT id FROM belege WHERE id={ph()} AND reise_code={ph()}", (int(m.group(1)), reise_code))
+        r = cur.fetchone()
+        return (r[0] if isinstance(r, tuple) else r["id"]) if r else None
+    finally:
+        cur.close(); db.close()
+
+
 async def fetch_mails() -> dict:
     """
     Holt alle Mails aus dem IMAP-Postfach und verarbeitet sie als Belege.
@@ -666,6 +716,7 @@ async def fetch_mails() -> dict:
     fehler_liste = []
     hinweise = []
     duplikate = 0
+    bei_habel = 0             # Belege, die laut Mail (Buchhaltung in An/CC oder „26-030 Habel“) schon im DMS liegen
     uebersprungen = []        # Kalender-Antworten u. ä.: kein Beleg, Mail bleibt (als gelesen) im Postfach
 
     try:
@@ -723,14 +774,26 @@ async def fetch_mails() -> dict:
             echte_anhaenge = [(fn, payload, ct) for fn, payload, ct in attachments
                               if fn.lower().endswith((".pdf",".jpg",".jpeg",".png",".heic",".webp",".tif",".tiff",".xml"))]
 
+            # v3.85: Buchhaltung in An/CC oder „26-030 Habel“ im Betreff → der Beleg liegt schon im Habel-DMS
+            in_habel = mail_an_buchhaltung(msg) or habel_kennung_im_betreff(betreff)
+
             if echte_anhaenge:
                 # Nur Anhänge verarbeiten – Body ist nur Benachrichtigung
                 for fn, payload, ct in echte_anhaenge:
+                    if in_habel:
+                        eigene_nr = eigene_beleg_nr_im_dateinamen(fn, reise_code)
+                        if eigene_nr:                        # unser eigenes Habel-PDF kommt zurück: kein neuer Beleg
+                            beleg_bei_habel_markieren(eigene_nr)
+                            duplikate += 1
+                            continue
                     result = await beleg_verarbeiten(payload, fn, reise_code, ct)
                     if result.get("duplikat"):
                         duplikate += 1
                     else:
                         belege_erstellt += 1
+                    if in_habel and result.get("beleg_id"):
+                        beleg_bei_habel_markieren(result["beleg_id"])
+                        bei_habel += 1
             else:
                 # Kein Anhang – Mail-Body selbst ist der Beleg
                 # Fehlersuche: Steht im Text etwas von einem Anhang oder hat die Mail weitere Teile,
@@ -763,6 +826,9 @@ async def fetch_mails() -> dict:
                         # hier mit „MAIL:…“ überschrieben und fehlte dann im Reiseplan.
                         if msg_id and result.get("beleg_id"):
                             mail_id_speichern(result["beleg_id"], msg_id)
+                    if in_habel and result.get("beleg_id"):
+                        beleg_bei_habel_markieren(result["beleg_id"])
+                        bei_habel += 1
 
             # Mail löschen (nach erfolgreicher Verarbeitung)
             mail.store(mid, "+FLAGS", "\\Deleted")
@@ -787,6 +853,7 @@ async def fetch_mails() -> dict:
         "importiert": importiert,
         "belege_erstellt": belege_erstellt,
         "duplikate": duplikate,
+        "bei_habel": bei_habel,
         "fehler": len(fehler_liste),
         "fehler_details": fehler_liste,
         "hinweise": hinweise,

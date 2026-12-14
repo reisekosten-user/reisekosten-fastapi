@@ -39,6 +39,8 @@ import mod_abwicklung as abw
 import mod_vorbereitung as vorb
 import mod_zusatzbeleg as zb
 import mod_erklaerung as erkl
+import mod_pruefregeln as pr
+import mod_reisen_schliessen as rab
 import mod_aufraeumen
 import mod_visum
 import mod_doku
@@ -53,7 +55,7 @@ from mod_beleg import (beleg_verarbeiten, gpt_analyse, gpt_analyse_bild,
                         _gleicher_reisender, _namens_tokens, _SEG_FELDER, _wert_gleich)
 import mod_belegdeckung as deckung_mod
 from mod_mail import (fetch_mails, sende_dms_mail, dms_konfiguriert, DMS_EMAIL_TO, smtp_diagnose,
-                      mail_id_spalte_sichern, mail_codes_reparieren, ist_mail_kennung)
+                      mail_id_spalte_sichern, mail_codes_reparieren, ist_mail_kennung, smtp_sitzung)
 from mod_vma_tage import (vma_berechnen, land_fuer_tag, trennungspauschale_berechnen,
                            fruehstueck_aus_beleg, vma_tage_generieren, land_fuer_letzten_tag,
                            vma_auto_aktualisieren, vma_auto_fuer_beleg)
@@ -132,6 +134,17 @@ mod_doku.SESSION_QUELLE = SESSION_SECRET_HERKUNFT      # für die Prüfung der E
 # "zeit" = Datum und Uhrzeit der Auslieferung (Ortszeit), "aenderungen" = 2-3 kurze Zeilen
 # zur Vorgängerversion. APP_VERSION wird automatisch aus dem obersten Eintrag gelesen.
 VERSIONEN = [
+    {"version": "3.86", "zeit": "2026-12-14 21:30", "aenderungen": [
+        "Neu: Reisen lassen sich abschließen (Reise-Seite: „🔒 Reise abschließen“, oder gesammelt unter Einstellungen › Reisen abschließen). Aufgaben und Warnungen einer abgeschlossenen Reise verschwinden aus Dashboard, Offene Aufgaben und Kreditkarten-Abgleich. Es wird nichts gelöscht, und jede Reise lässt sich wieder öffnen.",
+        "Der Sammel-Abschluss zeigt vorab alle Reisen bis Ende 2026 (außer den Reisen, die offen bleiben sollen, z. B. 26-030 und 26-041). Reisen mit Beginn oder Ende in 2027 bleiben immer unberührt."]},
+    {"version": "3.85", "zeit": "2026-12-14 20:00", "aenderungen": [
+        "Habel-Übergabe: Jeder Beleg geht jetzt in einer eigenen E-Mail an Habel (mit Prüf-Deckblatt), zuletzt eine Mail mit Reisekostenabrechnung und Erklärungen. Der Betreff beginnt mit dem Reisecode und „Habel“ (z. B. „26-030 Habel – Rechnung …“). Bereits gesendete Belege werden nicht noch einmal gesendet; bei einem Abbruch geht der Rest beim nächsten Klick raus.",
+        "Mail-Eingang: Steht buchhaltung@herrhammer.de bei einer eingehenden Mail in An oder CC, oder beginnt der Betreff mit „26-030 Habel“, liegt der Beleg schon im Habel-DMS und gilt sofort als gesendet. Ein von uns gesendetes Habel-PDF, das zurückkommt, legt keinen neuen Beleg an.",
+        "Die Vorschau zeigt jede Mail einzeln mit Betreff, Text und Dateien."]},
+    {"version": "3.84", "zeit": "2026-12-14 17:30", "aenderungen": [
+        "Neu: Reisen suchen nach Mitarbeiter und/oder Reisezeitraum (Menü Reisen und Dashboard).",
+        "Vier-Augen-Prinzip: Ein Organisator prüft keinen Beleg, der auf ihn selbst lautet, und erfasst oder bewertet keinen eigenen Vorschuss und keine eigene Rückgabe. Das übernimmt ein anderer Organisator.",
+        "Kreditkartenbelege in Fremdwährung sind erst prüfbar, wenn der Euro-Betrag laut Kartenabrechnung nachgetragen ist. Beim Prüfen entsteht hinter dem Original eine Prüfseite „Kreditkartenprüfung – Währungsumrechnung“ (Prüfer, Datum, Werte, errechneter Kurs). Ändern sich die Werte danach, verlangt die Habel-Übergabe eine erneute Prüfung."]},
     {"version": "3.83", "zeit": "2026-12-11 08:30", "aenderungen": [
         "Neu: Im Kalendereintrag eines Flugs (und einer Bahnfahrt) stehen jetzt Buchungscode und, wenn auf dem Beleg vorhanden, die Ticketnummer (E-Ticket). Beim Hotel stand der Buchungscode schon drin; er wird jetzt auch dann gefunden, wenn er nur in den ausgelesenen Daten steht.",
         "Gilt für neue Buchungen und für Einträge, die ohnehin aktualisiert werden. Bereits versendete Einträge bekommen die Nummern nicht per Sammel-Aktualisierung: Kommen sie nur dazu, geht keine Mail raus. Ändert sich eine vorhandene Nummer, geht eine Aktualisierung raus.",
@@ -1003,6 +1016,9 @@ async def startup():
     eigenbelege_pflichtfelder_reparieren()
     bewirtung_kosten_reparieren()
     habel_einzel_spalte_sichern()
+    spalte_sichern("belege", "pruef_umrechnung", "TEXT")
+    spalte_sichern("reisen", "abgeschlossen_am", "TEXT")
+    habel_altbestand_vermerken()
     spalte_sichern("bewirtungen", "teilbetrag", "NUMERIC(10,2)")
     spalte_sichern("bewirtungen", "art", "TEXT DEFAULT 'gaeste'")
     spalte_sichern("vma_tage", "satz_hinweis", "TEXT")
@@ -1582,18 +1598,30 @@ def beleg_detail(bid: int, request: Request):
                 'Die Übergabe an Habel erfolgt für die ganze Reise.</div>')
 
             pruef_button_text = "✓ Prüfung aktualisieren" if geprueft else "✓ Als geprüft markieren"
-            pruef_karte_html = f"""<div class="card">
-            <div class="card-header"><span class="card-title">✅ Prüfung & Übergabe an Habel</span></div>
-            <div class="card-body">
-              {pruef_status_html}
-              <form method="post" action="/beleg/{bid2}/pruefen" style="margin-top:10px">
+            try:
+                _sperre_db = get_db()
+                try:
+                    pruef_sperre = pruef_sperre_text(_sperre_db, bid2, request)
+                finally:
+                    _sperre_db.close()
+            except Exception:
+                pruef_sperre = None
+            if pruef_sperre:
+                pruef_formular_html = f'<div class="alert alert-warn" style="font-size:12px;margin-top:10px">{pruef_sperre}</div>'
+            else:
+                pruef_formular_html = f"""<form method="post" action="/beleg/{bid2}/pruefen" style="margin-top:10px">
                 <div class="form-group">
                   <label>Prüfvermerk</label>
                   <input type="text" name="pruef_vermerk" value="{pruef_vermerk or ''}"
                          placeholder="z.B. sachlich korrekt, Reise bestätigt">
                 </div>
                 <button type="submit" class="btn btn-primary" style="width:100%">{pruef_button_text}</button>
-              </form>
+              </form>"""
+            pruef_karte_html = f"""<div class="card">
+            <div class="card-header"><span class="card-title">✅ Prüfung & Übergabe an Habel</span></div>
+            <div class="card-body">
+              {pruef_status_html}
+              {pruef_formular_html}
               <hr style="border:none;border-top:1px solid var(--border);margin:14px 0">
               {dms_block_html}
             </div>
@@ -2576,24 +2604,68 @@ async def beleg_neu_anonymisieren_route(bid: int):
             f'<a href="/beleg/{bid}" class="btn btn-secondary">Zurück</a>'))
     return RedirectResponse(f"/beleg/{bid}", status_code=303)
 
+def pruef_werte_laden(db, bid: int) -> dict | None:
+    """Felder des Belegs, die für die Kreditkarten-Regel und die Prüfseite nötig sind (v3.84)."""
+    P = ph()
+    cur = db.cursor()
+    try:
+        cur.execute(f"""SELECT belegart, zahlungsart, waehrung, betrag_brutto, betrag_eur, betrag_eur_final,
+                        nebenkosten_eur, nebenkosten_beschreibung, kreditkarte_auslandsentgelt_eur,
+                        kreditkarte_karte, kk_abrechnung_datum, pruef_umrechnung
+                        FROM belege WHERE id={P}""", (bid,))
+        r = cur.fetchone()
+    finally:
+        cur.close()
+    if not r:
+        return None
+    namen = ["belegart", "zahlungsart", "waehrung", "betrag_brutto", "betrag_eur", "betrag_eur_final",
+             "nebenkosten_eur", "nebenkosten_beschreibung", "kreditkarte_auslandsentgelt_eur",
+             "kreditkarte_karte", "kk_abrechnung_datum", "pruef_umrechnung"]
+    d = {k: (r[k] if hasattr(r, "keys") else r[i]) for i, k in enumerate(namen)}
+    d["gesamt"] = gesamtbetrag_berechnen(d["betrag_brutto"], d["waehrung"], d["betrag_eur"], d["betrag_eur_final"],
+                                         d["nebenkosten_eur"], d["kreditkarte_auslandsentgelt_eur"])
+    return d
+
+
+def pruef_sperre_text(db, bid: int, request: Request) -> str | None:
+    """Warum der angemeldete Benutzer diesen Beleg jetzt nicht prüfen darf (None = darf prüfen). v3.84"""
+    t = pr.selbstpruefung_text(db, bid, request.session.get("kuerzel"), request.session.get("klarname"))
+    if t:
+        return t
+    w = pruef_werte_laden(db, bid)
+    if w and pr.kk_wartet(w):
+        return pr.kk_wartet_text()
+    return None
+
+
 @app.post("/beleg/{bid}/pruefen")
 async def beleg_pruefen(bid: int, request: Request):
     """Markiert einen Umsatzbeleg als geprüft, mit Prüfvermerk. Person + Zeitstempel
-    kommen automatisch aus dem eingeloggten Benutzer."""
+    kommen automatisch aus dem eingeloggten Benutzer.
+    v3.84: Eigene Belege prüft ein Organisator nicht selbst; Kreditkartenbelege in Fremdwährung erst nach
+    Nachtrag des Euro-Betrags (dann wird der Stand der Umrechnung festgehalten)."""
     form = await request.form()
     vermerk = (form.get("pruef_vermerk") or "").strip() or None
     geprueft_von = request.session.get("kuerzel") or "?"
     try:
         P = ph()
         db = get_db(); cur = db.cursor()
+        sperre = pruef_sperre_text(db, bid, request)
+        if sperre:
+            cur.close(); db.close()
+            return HTMLResponse(shell("Prüfung nicht möglich",
+                f'<div class="alert alert-err">{sperre}</div>'
+                f'<a href="/beleg/{bid}" class="btn btn-secondary">← Zurück zum Beleg</a>'), status_code=409)
+        w = pruef_werte_laden(db, bid)
+        stand_json = pr.stand_text(pr.stand(w, w["gesamt"])) if w and pr.kk_relevant(w) else None
         if is_postgres():
             cur.execute(f"UPDATE belege SET geprueft=TRUE, pruef_vermerk={P}, "
-                        f"geprueft_von={P}, geprueft_am=NOW() WHERE id={P}",
-                        (vermerk, geprueft_von, bid))
+                        f"geprueft_von={P}, geprueft_am=NOW(), pruef_umrechnung={P} WHERE id={P}",
+                        (vermerk, geprueft_von, stand_json, bid))
         else:
             cur.execute(f"UPDATE belege SET geprueft=1, pruef_vermerk={P}, "
-                        f"geprueft_von={P}, geprueft_am=datetime('now') WHERE id={P}",
-                        (vermerk, geprueft_von, bid))
+                        f"geprueft_von={P}, geprueft_am=datetime('now'), pruef_umrechnung={P} WHERE id={P}",
+                        (vermerk, geprueft_von, stand_json, bid))
         db.commit(); cur.close(); db.close()
         return RedirectResponse(f"/beleg/{bid}", status_code=303)
     except Exception as e:
@@ -2728,8 +2800,34 @@ def habel_paket_pruefen(rcode: str) -> dict:
             _db_e.close()
     except Exception:
         erklaerungen = []
+    try:   # v3.84: Kreditkartenbelege in Fremdwährung: Euro-Betrag nachgetragen und Prüfseite aktuell?
+        _db_u = get_db()
+        try:
+            for b in belege:
+                b["umrechnung_problem"] = None
+                if b["art"] in pr.KK_BELEGARTEN and b["geprueft"] and not b["gesendet_am"] and not b["einzel_am"]:
+                    w = pruef_werte_laden(_db_u, b["id"])
+                    if w and pr.kk_relevant(w):
+                        if pr.kk_wartet(w):
+                            b["umrechnung_problem"] = "Euro-Betrag laut Kartenabrechnung fehlt"
+                        elif not pr.stand_gleich(pr.stand_laden(w.get("pruef_umrechnung")), pr.stand(w, w["gesamt"])):
+                            b["umrechnung_problem"] = "Werte seit der Prüfung geändert, bitte erneut prüfen"
+        finally:
+            _db_u.close()
+    except Exception as ex:
+        print(f"[Prüfung] Umrechnungsstand nicht geprüft: {ex}")
+    try:
+        _db_a = get_db()
+        try:
+            abrechnung_da = habel_abrechnung_gesendet(_db_a, reise["code"])
+        finally:
+            _db_a.close()
+    except Exception:
+        abrechnung_da = False
+    alle_belege_raus = all(b["gesendet_am"] for b in belege)
     return {"reise": reise, "mitarbeiter": namen, "belege": belege, "offen": offen, "ohne_original": ohne_original,
-            "luecken": luecken_h, "bereits": bool(belege) and all(b["gesendet_am"] for b in belege),
+            "luecken": luecken_h, "bereits": bool(belege) and alle_belege_raus,
+            "abrechnung_gesendet": abrechnung_da, "fertig": alle_belege_raus and abrechnung_da,
             "erklaerungen": erklaerungen}
 
 
@@ -2744,6 +2842,10 @@ def habel_hindernisse(info: dict) -> list:
     if info["ohne_original"]:
         h.append("Für diese Belege ist kein Original-Dokument gespeichert: %s."
                  % ", ".join("#%s" % b["id"] for b in info["ohne_original"]))
+    umr = [b for b in info.get("belege", []) if b.get("umrechnung_problem")]
+    if umr:
+        h.append("Kreditkartenprüfung in Fremdwährung nicht vollständig: %s. Euro-Betrag nachtragen und den Beleg erneut prüfen."
+                 % "; ".join("#%s (%s)" % (b["id"], b["umrechnung_problem"]) for b in umr))
     zusatz = zb.offene_fuer_reise(((info.get("reise") or {}).get("code")) or "")
     if zusatz:
         h.append(zb.sperrtext(zusatz))
@@ -2802,6 +2904,8 @@ def habel_einzel_hindernisse(b: dict) -> list:
         h.append("Der Beleg ist noch nicht geprüft.")
     elif not b["original"]:
         h.append("Für den Beleg ist kein Original-Dokument gespeichert.")
+    elif b.get("umrechnung_problem"):
+        h.append("Kreditkartenprüfung: %s." % b["umrechnung_problem"])
     return h
 
 
@@ -2823,6 +2927,9 @@ def habel_einzel_karte_html(rcode: str) -> str:
             aktion = f'<a href="/beleg/{b["id"]}" style="color:#b91c1c;font-size:12px">✗ erst prüfen</a>'
         elif not b["original"]:
             aktion = '<span style="color:#b91c1c;font-size:12px">✗ kein Original</span>'
+        elif b.get("umrechnung_problem"):
+            aktion = (f'<a href="/beleg/{b["id"]}" style="color:#b91c1c;font-size:12px" '
+                      f'title="{e(b["umrechnung_problem"])}">✗ erneut prüfen (Kreditkarte)</a>')
         elif not konfiguriert:
             aktion = ('<button type="button" class="btn btn-secondary btn-sm" disabled style="opacity:.4;cursor:not-allowed" '
                       'title="Mail-Versand an Habel ist nicht eingerichtet">📤 Einzeln senden</button>')
@@ -2918,63 +3025,185 @@ def habel_reise_status_html(code: str) -> str:
     if not info.get("reise") or not info["belege"]:
         return '<span style="color:var(--muted)">keine prüfpflichtigen Belege</span>'
     n = len(info["belege"]); n_ok = sum(1 for b in info["belege"] if b["geprueft"])
-    if info["bereits"]:
+    if info["fertig"]:
         return '<span style="color:#166534">✓ an Habel gesendet</span>'
     if n_ok == n and not info["ohne_original"]:
         return '<span style="color:#166534;font-weight:600">✓ bereit zur Übergabe</span>'
     return f'<span style="color:#b45309">{n_ok} von {n} Belegen geprüft</span>'
 
 
-def habel_paket_bauen(info: dict, grenze_pruefen: bool = True) -> list:
-    """Erzeugt die Mail-Anhänge [(bytes, dateiname)]: Reisekostenabrechnung + jeder Beleg einzeln (mit Prüf-Deckblatt).
-    Wirft ValueError mit lesbarer Meldung."""
-    rcode = info["reise"]["code"]
-    namen = {b["id"]: b["name"] for b in info["belege"]}
-    antwort = abschluss_pdf_antwort(rcode, mit_originalen=False, anlagen_namen=namen)
-    if getattr(antwort, "media_type", "") != "application/pdf":
-        raise ValueError("Die Reisekostenabrechnung konnte nicht erzeugt werden.")
-    anhaenge = [(antwort.body, f"Reisekostenabrechnung_{rcode}.pdf")]
-    if info.get("erklaerungen"):
-        _db_e = get_db()
-        try:
-            for e_ in info["erklaerungen"]:
-                anhaenge.append((erkl.pdf_bauen(_db_e, rcode, e_["kuerzel"]), e_["name"]))
-        except Exception as ex:
-            raise ValueError(f"Die Erklärung des Reisenden konnte nicht erzeugt werden: {ex}")
-        finally:
-            _db_e.close()
-    for b in info["belege"]:
-        try:
-            anhaenge.append((pruef_pdf_fuer_beleg(b["id"]), b["name"]))
-        except Exception as e:
-            raise ValueError(f"Beleg #{b['id']} konnte nicht vorbereitet werden: {e}")
-    groesse = sum(len(x[0]) for x in anhaenge)
-    if grenze_pruefen and groesse > HABEL_MAX_MB * 1024 * 1024:
-        raise ValueError(f"Die Mail wäre {groesse / 1048576:.1f} MB groß (Grenze {HABEL_MAX_MB:g} MB). "
-                         "Bitte besonders große Belege verkleinern oder die Grenze (HABEL_MAX_MB) anheben.")
-    return anhaenge
+HABEL_ZEIT_BUDGET_S = 70          # so lange darf ein Sende-Klick höchstens laufen; der Rest folgt beim nächsten Klick
 
 
-def habel_mail_inhalt(info: dict) -> tuple:
-    """Betreff und Text der Habel-Mail (wird beim Senden und in der Vorschau gleich verwendet)."""
-    reise = info["reise"]; rcode = reise["code"]; n = len(info["belege"])
-    abr_name = f"Reisekostenabrechnung_{rcode}.pdf"
+def habel_abrechnung_gesendet(db, rcode: str) -> bool:
+    """Wurde die Reisekostenabrechnung (mit Erklärungen) dieser Reise schon an Habel gesendet?"""
+    cur = db.cursor()
+    try:
+        cur.execute(f"SELECT 1 FROM app_einstellungen WHERE schluessel={ph()}", ("habel_abrechnung:" + rcode,))
+        return cur.fetchone() is not None
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return False
+    finally:
+        cur.close()
+
+
+def habel_abrechnung_vermerken(rcode: str) -> None:
+    """Merkt sich, dass die Abrechnung der Reise gesendet wurde."""
+    db = get_db()
+    try:
+        erkl.tabelle_sichern(db)
+        cur = db.cursor()
+        P = ph()
+        cur.execute(f"INSERT INTO app_einstellungen (schluessel, wert) VALUES ({P},{P}) "
+                    f"ON CONFLICT (schluessel) DO UPDATE SET wert=EXCLUDED.wert",
+                    ("habel_abrechnung:" + rcode, datetime.now().strftime("%Y-%m-%d %H:%M")))
+        db.commit(); cur.close()
+    finally:
+        db.close()
+
+
+def habel_altbestand_vermerken() -> None:
+    """Einmalig beim Start (v3.85): Reisen, deren Belege alle schon mit der früheren Sammel-Mail an Habel gingen,
+    gelten als „Abrechnung gesendet“ (die frühere Mail enthielt sie). Sonst würde die Übergabe sie erneut anbieten."""
+    try:
+        db = get_db()
+        erkl.tabelle_sichern(db)
+        cur = db.cursor()
+        P = ph()
+        cur.execute(f"SELECT 1 FROM app_einstellungen WHERE schluessel={P}", ("habel_altbestand_385",))
+        if cur.fetchone():
+            cur.close(); db.close(); return
+        cur.execute(f"""SELECT reise_code FROM belege WHERE reise_code IS NOT NULL AND belegart IN {PRUEF_SQL}
+                        GROUP BY reise_code
+                        HAVING COUNT(*) > 0 AND COUNT(*) = COUNT(dms_versendet_am)""")
+        codes = [(r[0] if isinstance(r, tuple) else r["reise_code"]) for r in cur.fetchall()]
+        jetzt = datetime.now().strftime("%Y-%m-%d %H:%M")
+        for c in codes:
+            cur.execute(f"INSERT INTO app_einstellungen (schluessel, wert) VALUES ({P},{P}) "
+                        f"ON CONFLICT (schluessel) DO NOTHING", ("habel_abrechnung:" + c, jetzt))
+        cur.execute(f"INSERT INTO app_einstellungen (schluessel, wert) VALUES ({P},{P}) "
+                    f"ON CONFLICT (schluessel) DO NOTHING", ("habel_altbestand_385", jetzt))
+        db.commit(); cur.close(); db.close()
+        if codes:
+            print(f"[Startup] Habel: Abrechnung bei {len(codes)} früher gesendeten Reise(n) als gesendet vermerkt")
+    except Exception as ex:
+        print(f"[Startup] Habel-Altbestand nicht vermerkt: {ex}")
+
+
+def _betreff_text(*teile, maxlen: int = 110) -> str:
+    """Einzeiliger Betreff (Zeilenumbrüche und doppelte Leerzeichen weg, gekürzt)."""
+    t = " ".join(" ".join(str(x or "") for x in teile).split())
+    return t if len(t) <= maxlen else t[:maxlen - 1].rstrip() + "…"
+
+
+def habel_beleg_mail(info: dict, b: dict) -> tuple:
+    """Betreff und Text der Mail zu EINEM Beleg. Der Betreff beginnt mit „26-030 Habel“: Kommt die Mail oder ihr
+    Inhalt zurück, erkennt die App die Reise und dass der Beleg schon bei Habel liegt."""
+    reise = info["reise"]; rcode = reise["code"]
+    bet = ("%.2f %s" % (float(b["betrag"]), b["waehrung"])) if b["betrag"] else "ohne Betrag"
+    betreff = _betreff_text(rcode, "Habel –", b["art"], b["anbieter"] or "", "(Beleg Nr. %s)" % b["id"])
+    text = ("Beleg zur Reise %s – %s\nZeitraum: %s – %s\nReisende: %s\n\n"
+            "Anhang:\n - %s  (%s, %s, %s, %s)\n\n"
+            "Der Beleg ist geprüft (Prüf-Deckblatt im PDF).\n"
+            % (rcode, reise["titel"], fmt_date(reise["abreise"]), fmt_date(reise["rueckkehr"]),
+               ", ".join(info["mitarbeiter"]) or "–", b["name"], b["art"], b["anbieter"] or "–",
+               fmt_date(b["datum"]) if b["datum"] else "ohne Datum", bet))
+    return betreff, text
+
+
+def habel_abrechnung_mail(info: dict) -> tuple:
+    """Betreff und Text der Mail mit Reisekostenabrechnung und Erklärungen der Reisenden (ohne Belege)."""
+    reise = info["reise"]; rcode = reise["code"]
     erk = info.get("erklaerungen") or []
     erk_zeilen = "".join(" - %s  (Erklärung des Reisenden %s und Freigabe)\n" % (x["name"], x["klarname"]) for x in erk)
-    liste = "\n".join(" - %s  (%s, %s, %s, %s)" % (
-        b["name"], b["art"], b["anbieter"] or "–", fmt_date(b["datum"]) if b["datum"] else "ohne Datum",
-        ("%.2f %s" % (float(b["betrag"]), b["waehrung"])) if b["betrag"] else "ohne Betrag") for b in info["belege"])
-    betreff = "Reisekostenabrechnung %s – %s (%d Beleg%s)" % (rcode, reise["titel"], n, "" if n == 1 else "e")
+    betreff = _betreff_text(rcode, "Habel – Reisekostenabrechnung", reise["titel"])
     text = ("Reisekostenabrechnung %s – %s\nZeitraum: %s – %s\nReisende: %s\n\n"
-            "Anhänge (%d PDF-Dateien):\n - %s  (Abrechnung)\n%s%s\n\n"
-            "Alle Belege sind geprüft (Prüf-Deckblatt im jeweiligen PDF).\n%s"
+            "Anhänge (%d PDF-Dateien):\n - Reisekostenabrechnung_%s.pdf  (Abrechnung)\n%s\n"
+            "Die Belege dieser Reise gehen einzeln in eigenen E-Mails (Betreff beginnt mit „%s Habel“).\n%s"
             % (rcode, reise["titel"], fmt_date(reise["abreise"]), fmt_date(reise["rueckkehr"]),
-               ", ".join(info["mitarbeiter"]) or "–", n + 1 + len(erk), abr_name, erk_zeilen, liste,
+               ", ".join(info["mitarbeiter"]) or "–", 1 + len(erk), rcode, erk_zeilen, rcode,
                "Die Erklärung des Reisenden (digital unterschrieben) und die Freigabe liegen vor.\n" if erk else ""))
     return betreff, text
 
 
-def _habel_seite(info: dict, fehler: list | None = None, ok: bool = False, versendet: int = 0) -> str:
+def habel_mails_bauen(info: dict, erneut: bool = False, grenze_pruefen: bool = True) -> list:
+    """Alle Mails, die jetzt an Habel gehen: je Beleg eine (ohne die schon gesendeten, außer erneut) und zuletzt
+    eine mit der Reisekostenabrechnung und den Erklärungen (falls noch nicht gesendet, oder erneut).
+    Jede Mail: {"art", "rcode", "betreff", "text", "anhaenge": [(bytes, name)], "beleg_id"}. Wirft ValueError mit lesbarer Meldung."""
+    rcode = info["reise"]["code"]
+    mails = []
+    for b in info["belege"]:
+        if b["gesendet_am"] and not erneut:
+            continue
+        try:
+            daten = pruef_pdf_fuer_beleg(b["id"])
+        except Exception as e:
+            raise ValueError(f"Beleg #{b['id']} konnte nicht vorbereitet werden: {e}")
+        betreff, text = habel_beleg_mail(info, b)
+        mails.append({"art": "beleg", "rcode": rcode, "betreff": betreff, "text": text,
+                      "anhaenge": [(daten, b["name"])], "beleg_id": b["id"]})
+    if erneut or not info.get("abrechnung_gesendet"):
+        namen = {b["id"]: b["name"] for b in info["belege"]}
+        antwort = abschluss_pdf_antwort(rcode, mit_originalen=False, anlagen_namen=namen)
+        if getattr(antwort, "media_type", "") != "application/pdf":
+            raise ValueError("Die Reisekostenabrechnung konnte nicht erzeugt werden.")
+        anhaenge = [(antwort.body, f"Reisekostenabrechnung_{rcode}.pdf")]
+        if info.get("erklaerungen"):
+            _db_e = get_db()
+            try:
+                for e_ in info["erklaerungen"]:
+                    anhaenge.append((erkl.pdf_bauen(_db_e, rcode, e_["kuerzel"]), e_["name"]))
+            except Exception as ex:
+                raise ValueError(f"Die Erklärung des Reisenden konnte nicht erzeugt werden: {ex}")
+            finally:
+                _db_e.close()
+        betreff, text = habel_abrechnung_mail(info)
+        mails.append({"art": "abrechnung", "rcode": rcode, "betreff": betreff, "text": text,
+                      "anhaenge": anhaenge, "beleg_id": None})
+    if grenze_pruefen:
+        for m in mails:
+            groesse = sum(len(x[0]) for x in m["anhaenge"])
+            if groesse > HABEL_MAX_MB * 1024 * 1024:
+                was = ("Beleg #%s" % m["beleg_id"]) if m["beleg_id"] else "Die Abrechnung"
+                raise ValueError(f"{was} wäre als Mail {groesse / 1048576:.1f} MB groß (Grenze {HABEL_MAX_MB:g} MB). "
+                                 "Bitte verkleinern oder die Grenze (HABEL_MAX_MB) anheben.")
+    return mails
+
+
+def habel_mails_senden(mails: list) -> dict:
+    """Sendet die Mails nacheinander über eine Verbindung. Jeder gesendete Beleg wird sofort vermerkt, damit ein
+    Abbruch nichts doppelt sendet. Hört nach HABEL_ZEIT_BUDGET_S auf (Rest beim nächsten Klick).
+    Ergebnis: {"gesendet": n, "rest": n, "fehler": text oder None}"""
+    import time as _t
+    t0 = _t.monotonic()
+    gesendet = 0
+    P = ph()
+    with smtp_sitzung():
+        for i, m in enumerate(mails):
+            if _t.monotonic() - t0 > HABEL_ZEIT_BUDGET_S:
+                return {"gesendet": gesendet, "rest": len(mails) - i, "fehler": None}
+            a = m["anhaenge"]
+            erg = sende_dms_mail(m["betreff"], m["text"], a[0][0], a[0][1], weitere_anhaenge=a[1:])
+            if erg.get("fehler"):
+                was = ("Beleg #%s" % m["beleg_id"]) if m["beleg_id"] else "Die Abrechnung"
+                return {"gesendet": gesendet, "rest": len(mails) - i,
+                        "fehler": "%s konnte nicht gesendet werden: %s" % (was, erg["fehler"])}
+            gesendet += 1
+            if m["art"] == "beleg":
+                db = get_db(); cur = db.cursor()
+                jetzt = "NOW()" if is_postgres() else "datetime('now')"
+                cur.execute(f"UPDATE belege SET dms_versendet_am={jetzt} WHERE id={P}", (m["beleg_id"],))
+                db.commit(); cur.close(); db.close()
+            else:
+                habel_abrechnung_vermerken(m["rcode"])
+    return {"gesendet": gesendet, "rest": 0, "fehler": None}
+
+
+def _habel_seite(info: dict, fehler: list | None = None, ok: bool = False, versendet: int = 0, hinweis: str = "") -> str:
     from html import escape as e
     reise = info["reise"]; rcode = reise["code"]
     hind = habel_hindernisse(info)
@@ -2997,8 +3226,10 @@ def _habel_seite(info: dict, fehler: list | None = None, ok: bool = False, verse
     banner = ""
     if ok:
         banner += ('<div class="alert alert-ok" style="margin-bottom:16px">✓ Gesendet an <b>%s</b>: '
-                   'Reisekostenabrechnung und %d Beleg%s als einzelne PDF-Dateien in einer E-Mail.</div>'
-                   % (e(DMS_EMAIL_TO or "Habel"), n, "" if n == 1 else "e"))
+                   'jeder noch offene Beleg in einer eigenen E-Mail, dazu eine E-Mail mit der Reisekostenabrechnung.</div>'
+                   % e(DMS_EMAIL_TO or "Habel"))
+    if hinweis:
+        banner += '<div class="alert alert-warn" style="margin-bottom:16px">%s</div>' % e(hinweis)
     if fehler:
         banner += ('<div class="alert alert-err" style="margin-bottom:16px"><b>Nicht gesendet:</b>%s</div>'
                    % "".join("<div>• %s</div>" % e(x) for x in fehler))
@@ -3010,17 +3241,17 @@ def _habel_seite(info: dict, fehler: list | None = None, ok: bool = False, verse
                    'Jede Buchung braucht Rechnungen oder Quittungen. Es fehlt noch etwas zu:%s</div>'
                    % "".join("<div>• %s</div>" % e(x) for x in deckung_mod.luecken_texte(info["luecken"])))
     erneut = ""
-    if info["bereits"]:
+    if info["fertig"]:
         erneut = ('<label style="display:block;margin:10px 0;font-size:13px"><input type="checkbox" name="erneut" value="1" '
-                  'style="width:auto;margin-right:6px"> Alle Belege sind schon einmal gesendet worden – '
-                  'trotzdem erneut senden</label>')
+                  'style="width:auto;margin-right:6px"> Alles ist schon einmal gesendet worden – '
+                  'trotzdem alle Belege und die Abrechnung erneut senden</label>')
     teilweise = ""
-    if not info["bereits"] and any(b["gesendet_am"] for b in info["belege"]):
-        teilweise = ('<div style="font-size:12px;color:var(--muted);margin-top:8px">Ein Teil der Belege wurde früher schon '
-                     'gesendet. Die Mail enthält trotzdem immer alle Belege der Reise.</div>')
+    if not info["fertig"] and (any(b["gesendet_am"] for b in info["belege"]) or info["abrechnung_gesendet"]):
+        teilweise = ('<div style="font-size:12px;color:var(--muted);margin-top:8px">Ein Teil ist schon bei Habel (früher gesendet '
+                     'oder laut eingegangener Mail mit Buchhaltung in An/CC). Es gehen nur die übrigen Belege raus.</div>')
     knopf_attr = ('disabled title="Erst alle Hinweise oben erledigen" style="width:100%;opacity:.4;cursor:not-allowed"'
                   if hind else 'style="width:100%"')
-    dateien = n + 1
+    offen_mails = sum(1 for b in info["belege"] if not b["gesendet_am"]) + (0 if info["abrechnung_gesendet"] else 1)
     content = (
         '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;flex-wrap:wrap;gap:8px">'
         f'<div><h1 class="page-title" style="margin:0">📤 Übergabe an Habel {e(rcode)}</h1>'
@@ -3036,9 +3267,9 @@ def _habel_seite(info: dict, fehler: list | None = None, ok: bool = False, verse
         '<th style="text-align:right">Betrag</th><th>Prüfung</th><th>Früher gesendet</th></tr></thead>'
         f'<tbody>{zeilen}</tbody></table></div></div>'
         '<div class="card"><div class="card-header"><span class="card-title">2. Senden</span></div><div class="card-body">'
-        f'<p style="margin:0 0 8px 0;font-size:13px">Eine E-Mail an <b>{e(DMS_EMAIL_TO or "– nicht eingerichtet –")}</b> '
-        f'mit <b>{dateien} PDF-Datei{"" if dateien == 1 else "en"}</b>: die Reisekostenabrechnung '
-        'und jeder Beleg einzeln (mit Prüf-Deckblatt).</p>'
+        f'<p style="margin:0 0 8px 0;font-size:13px">An <b>{e(DMS_EMAIL_TO or "– nicht eingerichtet –")}</b> gehen '
+        f'<b>{offen_mails} E-Mail{"" if offen_mails == 1 else "s"}</b>: jeder noch nicht gesendete Beleg in einer eigenen Mail '
+        '(mit Prüf-Deckblatt) und zuletzt eine Mail mit der Reisekostenabrechnung. Der Betreff beginnt mit dem Reisecode und „Habel“.</p>'
         f'<form method="post" action="/reise/{e(rcode)}/habel/senden" style="margin:0">{erneut}'
         f'<button type="submit" class="btn btn-success" {knopf_attr}>📤 Jetzt an Habel senden</button></form>'
         f'{teilweise}'
@@ -3056,82 +3287,84 @@ def reise_habel_anzeigen(code: str, request: Request, ok: str = ""):
     return HTMLResponse(_habel_seite(info, ok=bool(ok)))
 
 
-def _habel_vorschau_seite(info: dict) -> str:
-    """Zeigt Mail (Empfänger, Betreff, Text) und alle Dateien zum Anklicken – ohne etwas zu senden."""
+def _habel_vorschau_seite(info: dict, erneut: bool = False) -> str:
+    """Zeigt alle Mails (Empfänger, Betreff, Text) und ihre Dateien zum Anklicken – ohne etwas zu senden."""
     from html import escape as e
     import pypdf
     rcode = info["reise"]["code"]
-    betreff, text = habel_mail_inhalt(info)
-    zeilen = ""; gesamt = 0; fehler_html = ""
+    fehler_html = ""
     try:
-        anhaenge = habel_paket_bauen(info, grenze_pruefen=False)
+        mails = habel_mails_bauen(info, erneut=erneut, grenze_pruefen=False)
     except ValueError as ex:
-        anhaenge = []
+        mails = []
         fehler_html = '<div class="alert alert-err" style="margin-bottom:16px">%s</div>' % e(str(ex))
-    for i, (daten, name) in enumerate(anhaenge):
-        gesamt += len(daten)
-        try:
-            seiten = len(pypdf.PdfReader(io.BytesIO(daten)).pages)
-        except Exception:
-            seiten = "?"
-        n_erk = len(info.get("erklaerungen") or [])
-        if i == 0:
-            link, was, hinweis = f"/reise/{e(rcode)}/habel/datei/abrechnung", "Reisekostenabrechnung", ""
-        elif i <= n_erk:
-            x_ = info["erklaerungen"][i - 1]
-            link, was, hinweis = f"/reise/{e(rcode)}/habel/datei/erkl-{e(x_['kuerzel'])}", f"Erklärung und Freigabe · {e(x_['klarname'])}", ""
-        else:
-            b = info["belege"][i - 1 - n_erk]
-            link = f"/reise/{e(rcode)}/habel/datei/{b['id']}"
-            bet = ("%.2f %s" % (float(b["betrag"]), b["waehrung"])) if b["betrag"] else "ohne Betrag"
-            was = "%s · %s · %s" % (e(b["art"]), e(b["anbieter"] or "–"), bet)
-            hinweis = "" if b["geprueft"] else '<span style="color:#b91c1c">noch nicht geprüft</span>'
-        zeilen += ('<tr><td>%d</td><td><a href="%s" target="_blank" style="font-family:monospace;font-size:12px">%s</a></td>'
-                   '<td style="font-size:12px">%s</td><td style="text-align:right">%s</td>'
-                   '<td style="text-align:right;font-size:12px">%.0f KB</td><td style="font-size:12px">%s</td></tr>'
-                   % (i + 1, link, e(name), was, seiten, len(daten) / 1024, hinweis))
-    grenze = HABEL_MAX_MB * 1024 * 1024
-    gr_txt = ("%s von höchstens %g MB" % (("%.1f MB" % (gesamt / 1048576)) if gesamt >= 1048576 else ("%.0f KB" % (gesamt / 1024)),
-                                         HABEL_MAX_MB))
-    gr_farbe = "#b91c1c" if gesamt > grenze else "var(--muted)"
+    n_erk = len(info.get("erklaerungen") or [])
+    karten = ""; gesamt = 0
+    for nr, m in enumerate(mails, start=1):
+        zeilen = ""
+        for i, (daten, name) in enumerate(m["anhaenge"]):
+            gesamt += len(daten)
+            try:
+                seiten = len(pypdf.PdfReader(io.BytesIO(daten)).pages)
+            except Exception:
+                seiten = "?"
+            if m["art"] == "abrechnung" and i == 0:
+                link, was = f"/reise/{e(rcode)}/habel/datei/abrechnung", "Reisekostenabrechnung"
+            elif m["art"] == "abrechnung":
+                x_ = info["erklaerungen"][i - 1]
+                link, was = f"/reise/{e(rcode)}/habel/datei/erkl-{e(x_['kuerzel'])}", f"Erklärung und Freigabe · {e(x_['klarname'])}"
+            else:
+                b_ = next(x for x in info["belege"] if x["id"] == m["beleg_id"])
+                link = f"/reise/{e(rcode)}/habel/datei/{b_['id']}"
+                bet = ("%.2f %s" % (float(b_["betrag"]), b_["waehrung"])) if b_["betrag"] else "ohne Betrag"
+                was = "%s · %s · %s" % (e(b_["art"]), e(b_["anbieter"] or "–"), bet)
+            zeilen += ('<tr><td><a href="%s" target="_blank" style="font-family:monospace;font-size:12px">%s</a></td>'
+                       '<td style="font-size:12px">%s</td><td style="text-align:right">%s</td>'
+                       '<td style="text-align:right;font-size:12px">%.0f KB</td></tr>'
+                       % (link, e(name), was, seiten, len(daten) / 1024))
+        karten += ('<div class="card" style="margin-bottom:12px"><div class="card-header"><span class="card-title">'
+                   f'Mail {nr} von {len(mails)}</span></div><div class="card-body" style="font-size:13px">'
+                   f'<div><b>An:</b> {e(DMS_EMAIL_TO or "– nicht eingerichtet –")}</div>'
+                   f'<div style="margin-top:4px"><b>Betreff:</b> {e(m["betreff"])}</div>'
+                   f'<pre style="margin:10px 0;padding:10px;background:#f8fafc;border:1px solid var(--border);border-radius:8px;'
+                   f'white-space:pre-wrap;font-size:12px">{e(m["text"])}</pre>'
+                   '<div class="table-wrap"><table><thead><tr><th>Datei</th><th>Inhalt</th>'
+                   '<th style="text-align:right">Seiten</th><th style="text-align:right">Größe</th></tr></thead>'
+                   f'<tbody>{zeilen}</tbody></table></div></div></div>')
+    if not mails and not fehler_html:
+        karten = '<div class="alert alert-ok">Alles ist schon bei Habel. Es wäre nichts zu senden.</div>'
     offen = ""
     if info["offen"] or info["ohne_original"]:
         offen = ('<div class="alert alert-warn" style="margin-bottom:16px">Vorschau – gesendet werden darf erst, wenn alle Belege '
                  'geprüft sind (noch offen: %s).</div>'
                  % e(", ".join("#%s" % b["id"] for b in info["offen"] + info["ohne_original"])))
+    ueberspringt = [b for b in info["belege"] if b["gesendet_am"]] if not erneut else []
+    skip = ""
+    if ueberspringt:
+        skip = ('<div style="font-size:12px;color:var(--muted);margin-bottom:12px">Schon bei Habel, daher nicht in der Vorschau: %s</div>'
+                % e(", ".join("#%s" % b["id"] for b in ueberspringt)))
     content = (
         '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;flex-wrap:wrap;gap:8px">'
-        f'<div><h1 class="page-title" style="margin:0">👁 Vorschau Habel-Mail {e(rcode)}</h1>'
-        f'<div style="color:var(--muted);font-size:13px">{e(info["reise"]["titel"])}</div></div>'
+        f'<div><h1 class="page-title" style="margin:0">👁 Vorschau Habel-Mails {e(rcode)}</h1>'
+        f'<div style="color:var(--muted);font-size:13px">{e(info["reise"]["titel"])} · {len(mails)} Mail{"" if len(mails) == 1 else "s"}, '
+        f'zusammen {gesamt / 1048576:.1f} MB</div></div>'
         '<div style="display:flex;gap:8px">'
         f'<a href="/reise/{e(rcode)}/habel" class="btn btn-secondary">← Übergabe an Habel</a>'
         f'<a href="/reise/{e(rcode)}" class="btn btn-secondary">Reise</a></div></div>'
         '<div class="alert alert-ok" style="margin-bottom:16px">Nur eine Vorschau: Es wird nichts gesendet. '
-        'Die Dateien sind genau die, die später in der Mail hängen.</div>'
-        f'{offen}{fehler_html}'
-        '<div class="card" style="margin-bottom:16px"><div class="card-header"><span class="card-title">Die Mail</span></div>'
-        '<div class="card-body" style="font-size:13px">'
-        f'<div><b>An:</b> {e(DMS_EMAIL_TO or "– nicht eingerichtet –")}</div>'
-        f'<div style="margin-top:4px"><b>Betreff:</b> {e(betreff)}</div>'
-        f'<pre style="margin:10px 0 0 0;padding:10px;background:#f8fafc;border:1px solid var(--border);border-radius:8px;'
-        f'white-space:pre-wrap;font-size:12px">{e(text)}</pre></div></div>'
-        '<div class="card"><div class="card-header">'
-        f'<span class="card-title">Dateien in der Mail ({len(anhaenge)}) – zum Öffnen anklicken</span>'
-        f'<span style="font-size:12px;color:{gr_farbe}">Gesamt {gr_txt}</span></div>'
-        '<div class="table-wrap"><table><thead><tr><th>Nr.</th><th>Datei</th><th>Inhalt</th>'
-        '<th style="text-align:right">Seiten</th><th style="text-align:right">Größe</th><th></th></tr></thead>'
-        f'<tbody>{zeilen}</tbody></table></div></div>')
-    return shell("Vorschau Habel-Mail %s" % rcode, content, "reisen")
+        'Die Dateien sind genau die, die später in den Mails hängen.</div>'
+        f'{offen}{fehler_html}{skip}{karten}')
+    return shell("Vorschau Habel-Mails %s" % rcode, content, "reisen")
 
 
 @app.get("/reise/{code}/habel/vorschau", response_class=HTMLResponse)
-def reise_habel_vorschau(code: str, request: Request):
+def reise_habel_vorschau(code: str, request: Request, erneut: str = ""):
     if not ist_organisator(request):
         return HTMLResponse(shell("Kein Zugriff", '<div class="alert alert-err">Nur Organisatoren.</div>'), status_code=403)
     info = habel_paket_pruefen(code.upper())
     if not info["reise"]:
         return HTMLResponse(shell("Fehler", '<div class="alert alert-err">Reise nicht gefunden.</div>'), status_code=404)
-    return HTMLResponse(_habel_vorschau_seite(info))
+    return HTMLResponse(_habel_vorschau_seite(info, erneut=bool(erneut)))
 
 
 @app.get("/reise/{code}/habel/datei/{datei}")
@@ -3172,7 +3405,8 @@ def reise_habel_datei(code: str, datei: str, request: Request):
 
 @app.post("/reise/{code}/habel/senden")
 def reise_habel_senden(code: str, request: Request, erneut: str = Form("")):
-    """Eine Mail an Habel: Reisekostenabrechnung + jeder Beleg einzeln. Geprüft wird hier erneut (nicht nur auf der Seite)."""
+    """Sendet jeden noch nicht gesendeten Beleg in einer eigenen Mail an Habel und zuletzt die Reisekostenabrechnung.
+    Geprüft wird hier erneut (nicht nur auf der Seite). Jeder gesendete Beleg wird sofort vermerkt."""
     if not ist_organisator(request):
         return HTMLResponse(shell("Kein Zugriff", '<div class="alert alert-err">Nur Organisatoren.</div>'), status_code=403)
     rcode = code.upper()
@@ -3180,27 +3414,26 @@ def reise_habel_senden(code: str, request: Request, erneut: str = Form("")):
     if not info["reise"]:
         return HTMLResponse(shell("Fehler", '<div class="alert alert-err">Reise nicht gefunden.</div>'), status_code=404)
     fehler = habel_hindernisse(info)
-    if not fehler and info["bereits"] and not erneut:
+    if not fehler and info["fertig"] and not erneut:
         fehler.append("Diese Reise wurde schon an Habel gesendet. Zum erneuten Senden bitte den Haken setzen.")
-    anhaenge = []
+    mails = []
     if not fehler:
         try:
-            anhaenge = habel_paket_bauen(info)
+            mails = habel_mails_bauen(info, erneut=bool(erneut))
         except ValueError as ex:
             fehler.append(str(ex))
     if fehler:
         return HTMLResponse(_habel_seite(info, fehler=fehler), status_code=409)
-    betreff, text = habel_mail_inhalt(info)
-    ergebnis = sende_dms_mail(betreff, text, anhaenge[0][0], anhaenge[0][1], weitere_anhaenge=anhaenge[1:])
-    if ergebnis.get("fehler"):
-        return HTMLResponse(_habel_seite(info, fehler=["Der Versand ist fehlgeschlagen: %s" % ergebnis["fehler"]]), status_code=502)
-    if info["belege"]:
-        P = ph()
-        db = get_db(); cur = db.cursor()
-        jetzt = "NOW()" if is_postgres() else "datetime('now')"
-        for b in info["belege"]:
-            cur.execute(f"UPDATE belege SET dms_versendet_am={jetzt} WHERE id={P}", (b["id"],))
-        db.commit(); cur.close(); db.close()
+    erg = habel_mails_senden(mails)
+    info = habel_paket_pruefen(rcode)
+    if erg["fehler"]:
+        return HTMLResponse(_habel_seite(info, fehler=[
+            "%d von %d Mails sind raus. %s Beim nächsten Klick gehen nur die übrigen." % (erg["gesendet"], len(mails), erg["fehler"])]),
+            status_code=502)
+    if erg["rest"]:
+        return HTMLResponse(_habel_seite(info, hinweis=(
+            "%d von %d Mails sind raus. Es sind noch %d übrig: bitte noch einmal auf „Jetzt an Habel senden“ klicken."
+            % (erg["gesendet"], len(mails), erg["rest"]))))
     return RedirectResponse(f"/reise/{rcode}/habel?ok=1", status_code=303)
 
 
@@ -3248,13 +3481,7 @@ def reise_habel_beleg_senden(code: str, bid: int, request: Request, erneut: str 
         return HTMLResponse(_habel_einzel_ergebnis_seite(rcode, bid, fehler=fehler), status_code=409)
     reise = info["reise"]
     bet = ("%.2f %s" % (float(b["betrag"]), b["waehrung"])) if b["betrag"] else "ohne Betrag"
-    betreff = "Beleg %s – %s %s (Nr. %s)" % (rcode, b["art"], b["anbieter"] or "–", bid)
-    text = ("Einzelbeleg zur Reise %s – %s\nZeitraum: %s – %s\nReisende: %s\n\n"
-            "Anhang:\n - %s  (%s, %s, %s, %s)\n\n"
-            "Der Beleg ist geprüft (Prüf-Deckblatt im PDF). Einzelversand: Die Reisekostenabrechnung ist nicht enthalten.\n"
-            % (rcode, reise["titel"], fmt_date(reise["abreise"]), fmt_date(reise["rueckkehr"]),
-               ", ".join(info["mitarbeiter"]) or "–", b["name"], b["art"], b["anbieter"] or "–",
-               fmt_date(b["datum"]) if b["datum"] else "ohne Datum", bet))
+    betreff, text = habel_beleg_mail(info, b)
     ergebnis = sende_dms_mail(betreff, text, daten, b["name"])
     if ergebnis.get("fehler"):
         return HTMLResponse(_habel_einzel_ergebnis_seite(rcode, bid, fehler=[
@@ -3419,7 +3646,27 @@ def pruef_pdf_fuer_beleg(bid: int) -> bytes:
                                         anbieter, float(betrag) if betrag else None,
                                         waehrung, belegdat)
     original = s3_download(s3o)
-    return beleg_mit_pruefkopf(original, deckblatt)
+    pdf = beleg_mit_pruefkopf(original, deckblatt)
+    return pruefseite_anhaengen(bid, pdf, geprueft_von, geprueft_am, rcode, anbieter, belegdat)
+
+
+def pruefseite_anhaengen(bid: int, pdf: bytes, geprueft_von, geprueft_am, rcode, anbieter, belegdat) -> bytes:
+    """Kreditkartenbeleg in Fremdwährung: Prüfseite „Währungsumrechnung“ hinter den Beleg hängen (v3.84).
+    Es zählt der Stand beim Prüfen; fehlt er (Prüfung vor v3.84), gelten die aktuellen Werte."""
+    db = get_db()
+    try:
+        w = pruef_werte_laden(db, bid)
+        if not w or not pr.kk_relevant(w):
+            return pdf
+        stand = pr.stand_laden(w.get("pruef_umrechnung")) or pr.stand(w, w["gesamt"])
+        cur = db.cursor()
+        cur.execute(f"SELECT rechnungsnummer, reisender FROM belege WHERE id={ph()}", (bid,))
+        r = cur.fetchone(); cur.close()
+        rechnr = (r[0] if r else None); reisender = (r[1] if r else None)
+    finally:
+        db.close()
+    seite = pr.pruefseite_pdf(stand, geprueft_von, geprueft_am, rcode, anbieter, belegdat, rechnr, reisender)
+    return pr.pdf_anhaengen(pdf, seite)
 
 @app.get("/beleg/{bid}/erechnung-xml")
 def beleg_erechnung_xml(bid: int):
@@ -3910,6 +4157,7 @@ async def mails_abrufen():
           {result.get("belege_erstellt",0)} Belege erstellt &nbsp;·&nbsp;
           {result.get("duplikate",0)} Duplikate &nbsp;·&nbsp;
           {result.get("fehler",0)} Fehler
+          {f'&nbsp;·&nbsp; {result["bei_habel"]} Beleg(e) liegen laut Mail schon bei Habel (als gesendet markiert)' if result.get("bei_habel") else ""}
           {f'&nbsp;·&nbsp; {result["uebersprungen"]} übersprungen (Kalender-Antworten, Abwesenheitsnotizen, Zustellberichte)' if result.get("uebersprungen") else ""}
         </div>
         {fehler_html}
@@ -6596,7 +6844,7 @@ def todo_liste_laden() -> list:
         #    Kreditkarten-Belege stehen unter 1b (Abgleich mit der VISA-Abrechnung) und werden hier nicht doppelt gemeldet.
         cur.execute(f"""SELECT COUNT(*) FROM belege
             WHERE waehrung != 'EUR' AND betrag_eur_final IS NULL AND betrag_brutto IS NOT NULL
-            AND zahlungsart = 'Bar'""")
+            AND zahlungsart = 'Bar' AND {rab.sql_beleg_reise_offen()}""")
         n = cur.fetchone()[0]
         if n:
             aufgaben.append({"icon": "💶", "prio": "warn",
@@ -6607,7 +6855,8 @@ def todo_liste_laden() -> list:
 
     try:
         # 1b. Kreditkarten-Belege aus dem Ausland, noch nicht mit der VISA-Abrechnung abgeglichen
-        cur.execute(f"SELECT COUNT(*) FROM belege b WHERE {_KK_AUSLAND_WHERE} AND b.kk_abrechnung_datum IS NULL")
+        cur.execute(f"SELECT COUNT(*) FROM belege b WHERE {_KK_AUSLAND_WHERE} AND b.kk_abrechnung_datum IS NULL "
+                    f"AND {rab.sql_beleg_reise_offen('b')}")
         n = cur.fetchone()[0]
         if n:
             aufgaben.append({"icon": "🌍", "prio": "warn",
@@ -6621,7 +6870,7 @@ def todo_liste_laden() -> list:
         cur.execute(f"""SELECT COUNT(*) FROM belege b
             JOIN reisen r ON r.code = b.reise_code
             WHERE b.belegart IN {PRUEF_SQL} AND b.geprueft = {'FALSE' if is_postgres() else '0'}
-            AND r.rueckkehr < {P} AND COALESCE(r.status,'aktiv') = 'aktiv'""", (today,))
+            AND r.rueckkehr < {P} AND COALESCE(r.status,'aktiv') = 'aktiv' AND r.abgeschlossen_am IS NULL""", (today,))
         n = cur.fetchone()[0]
         if n:
             aufgaben.append({"icon": "✅", "prio": "danger",
@@ -6632,11 +6881,13 @@ def todo_liste_laden() -> list:
 
     try:
         # 3. Reisen, bei denen alle prüfpflichtigen Belege geprüft sind, die aber noch nicht an Habel gesendet wurden
-        #    (an Habel geht die ganze Reise in einer Mail, nicht der einzelne Beleg)
+        #    (seit v3.85 geht jeder Beleg in einer eigenen Mail, die Abrechnung zuletzt; die Aufgabe bleibt, bis beides raus ist)
         cur.execute(f"""SELECT r.code FROM reisen r
-            WHERE r.rueckkehr < {P}
-            AND EXISTS (SELECT 1 FROM belege b WHERE b.reise_code = r.code
-                        AND b.belegart IN {PRUEF_SQL} AND b.dms_versendet_am IS NULL)
+            WHERE r.rueckkehr < {P} AND r.abgeschlossen_am IS NULL
+            AND EXISTS (SELECT 1 FROM belege b WHERE b.reise_code = r.code AND b.belegart IN {PRUEF_SQL})
+            AND (EXISTS (SELECT 1 FROM belege b WHERE b.reise_code = r.code
+                         AND b.belegart IN {PRUEF_SQL} AND b.dms_versendet_am IS NULL)
+                 OR NOT EXISTS (SELECT 1 FROM app_einstellungen e WHERE e.schluessel = 'habel_abrechnung:' || r.code))
             AND NOT EXISTS (SELECT 1 FROM belege b WHERE b.reise_code = r.code
                         AND b.belegart IN {PRUEF_SQL} AND b.geprueft = {'FALSE' if is_postgres() else '0'})
             ORDER BY r.rueckkehr""", (today,))
@@ -6652,7 +6903,7 @@ def todo_liste_laden() -> list:
     try:
         # 4. Fehlende Pflichtfelder
         cur.execute(f"""SELECT COUNT(*) FROM belege
-            WHERE pflichtfelder_ok = {'FALSE' if is_postgres() else '0'}""")
+            WHERE pflichtfelder_ok = {'FALSE' if is_postgres() else '0'} AND {rab.sql_beleg_reise_offen()}""")
         n = cur.fetchone()[0]
         if n:
             aufgaben.append({"icon": "⚠", "prio": "danger",
@@ -6665,7 +6916,7 @@ def todo_liste_laden() -> list:
         # 5. Reisen abgeschlossen (Rückkehr liegt bereits zurück), aber noch
         # mindestens ein Rechnungs-/Quittungsbeleg ungeprüft oder ungesendet
         cur.execute(f"""SELECT DISTINCT r.code, r.titel FROM reisen r
-            WHERE r.rueckkehr < {P} AND COALESCE(r.status,'aktiv') = 'aktiv' AND EXISTS (
+            WHERE r.rueckkehr < {P} AND COALESCE(r.status,'aktiv') = 'aktiv' AND r.abgeschlossen_am IS NULL AND EXISTS (
                 SELECT 1 FROM belege b WHERE b.reise_code = r.code
                 AND b.belegart IN {PRUEF_SQL}
                 AND (b.geprueft = {'FALSE' if is_postgres() else '0'} OR b.dms_versendet_am IS NULL)
@@ -6690,7 +6941,7 @@ def todo_liste_laden() -> list:
 
     try:
         # 7. A1-Bescheinigung bei Reisen in Europa (vor der Abreise nötig)
-        a1_t = mod_a1.a1_todos()
+        a1_t = rab.ohne_abgeschlossene(mod_a1.a1_todos())
         if a1_t:
             bald = [t for t in a1_t if t["abreise"] and (t["abreise"] - date.today()).days <= 14]
             aufgaben.append({"icon": "🛂", "prio": "danger" if bald else "warn",
@@ -6701,7 +6952,7 @@ def todo_liste_laden() -> list:
 
     try:
         # 8. Einreisegenehmigung (eTA/ESTA/eVisa): Vorschlag fürs Visa-Profil noch nicht übernommen
-        vv = mod_visum.offene_vorschlaege()
+        vv = rab.ohne_abgeschlossene(mod_visum.offene_vorschlaege())
         if vv:
             aufgaben.append({"icon": "🛂", "prio": "warn",
                 "text": f'Visum-Vorschlag prüfen ({len(vv)})',
@@ -6711,7 +6962,7 @@ def todo_liste_laden() -> list:
 
     try:
         # 10. Zusatzbelege zur Verpflegung fehlen (Abschluss gesperrt)
-        for t in zb.alle_offenen():
+        for t in rab.ohne_abgeschlossene(zb.alle_offenen()):
             aufgaben.append({"icon": "🍽", "prio": "warn",
                 "text": f'Zusatzbeleg Verpflegung fehlt bei {t["reise_code"]} ({t["anzahl"]})',
                 "sub": "Anwesende, Anlass und Unterschrift – ohne sie ist der Abschluss gesperrt",
@@ -6720,7 +6971,7 @@ def todo_liste_laden() -> list:
 
     try:
         # 10b. v3.82: Erklärung des Reisenden fehlt bzw. Freigabe wartet
-        for t in erkl.alle_offenen():
+        for t in rab.ohne_abgeschlossene(erkl.alle_offenen()):
             if t["fehlt"]:
                 aufgaben.append({"icon": "✍", "prio": "warn",
                     "text": f'Erklärung des Reisenden fehlt bei {t["reise_code"]} ({t["fehlt"]})',
@@ -6735,7 +6986,7 @@ def todo_liste_laden() -> list:
 
     try:
         # 9. Abgesagte/verschobene Reisen: offene Punkte der Abwicklung und erwartete Erstattungen
-        for t in abw.offene_aufgaben():
+        for t in rab.ohne_abgeschlossene(abw.offene_aufgaben(), "code"):
             teile = []
             if t["offen"]:
                 teile.append(f'{t["offen"]} Punkt{"e" if t["offen"] != 1 else ""} offen')
@@ -6765,6 +7016,7 @@ def todo_belege_laden() -> list:
             b.pflichtfelder_ok, b.belegart,
             CASE WHEN COALESCE(r.status,'aktiv') = 'aktiv' THEN r.rueckkehr ELSE NULL END AS rueckkehr, b.zahlungsart
         FROM belege b LEFT JOIN reisen r ON r.code = b.reise_code
+        WHERE r.abgeschlossen_am IS NULL
         ORDER BY b.erstellt DESC""")
     rows = cur.fetchall()
     cur.close(); db.close()
@@ -6833,7 +7085,7 @@ def todo_reisen_laden() -> list:
     P = ph()
     today = date.today().isoformat()
     cur.execute(f"""SELECT DISTINCT r.code, r.titel, r.rueckkehr FROM reisen r
-        WHERE r.rueckkehr < {P} AND COALESCE(r.status,'aktiv') = 'aktiv' AND EXISTS (
+        WHERE r.rueckkehr < {P} AND COALESCE(r.status,'aktiv') = 'aktiv' AND r.abgeschlossen_am IS NULL AND EXISTS (
             SELECT 1 FROM belege b WHERE b.reise_code = r.code
             AND b.belegart IN {PRUEF_SQL}
             AND (b.geprueft = {'FALSE' if is_postgres() else '0'} OR b.dms_versendet_am IS NULL)
@@ -7153,9 +7405,9 @@ def dashboard(request: Request):
             })
         try:
             cur2.execute(
-                "SELECT id FROM belege WHERE pflichtfelder_ok = FALSE ORDER BY erstellt DESC"
+                f"SELECT id FROM belege WHERE pflichtfelder_ok = FALSE AND {rab.sql_beleg_reise_offen()} ORDER BY erstellt DESC"
                 if is_postgres() else
-                "SELECT id FROM belege WHERE pflichtfelder_ok = 0 ORDER BY erstellt DESC")
+                f"SELECT id FROM belege WHERE pflichtfelder_ok = 0 AND {rab.sql_beleg_reise_offen()} ORDER BY erstellt DESC")
             fehler_ids = [row[0] for row in cur2.fetchall()]
             n_fehler = len(fehler_ids)
             if n_fehler > 0:
@@ -7172,6 +7424,7 @@ def dashboard(request: Request):
                    AND betrag_brutto IS NOT NULL AND betrag_eur_final IS NULL
                    AND COALESCE(zahlungsart,'') != 'DurchKunde'
                    AND COALESCE(belegart,'') NOT IN {EIGENBELEG_SQL}
+                   AND {rab.sql_beleg_reise_offen()}
                    ORDER BY erstellt DESC""")
             kurs_ids = [row[0] for row in cur2.fetchall()]
             n_kurs = len(kurs_ids)
@@ -7184,6 +7437,8 @@ def dashboard(request: Request):
         except: pass
         try:
             for a in offene_alerts_fuer_dashboard():
+                if rab.beleg_in_abgeschlossener_reise(a["beleg_id"]):
+                    continue
                 icon = "✈" if a["typ"] == "Flug" else "🚆"
                 verspaetung_txt = f' · +{a["verspaetung"]} Min' if a.get("verspaetung") else ""
                 alarme.append({
@@ -7281,6 +7536,7 @@ def dashboard(request: Request):
           </div>
         </div>
 
+        {reisen_suchbox_html()}
         {visa_html}
         {todo_html}
         {warn_html}
@@ -8506,31 +8762,83 @@ async def mitarbeiter_bearbeiten(kuerzel: str, request: Request):
 # ── Reisen ─────────────────────────────────────────────────────────────────────
 
 # ── Reisen + Länder + VMA-Tabelle ─────────────────────────────────────────────
+def _datum_iso_oder_leer(v) -> str:
+    """Datum als JJJJ-MM-TT, sonst leer (ungültige Eingaben werden ignoriert)."""
+    try:
+        return date.fromisoformat((v or "").strip()[:10]).isoformat()
+    except ValueError:
+        return ""
+
+
+def reisen_suchbox_html(mitarbeiter: str = "", von: str = "", bis: str = "", treffer=None) -> str:
+    """Suchfeld für Reisen: Mitarbeiter und/oder Zeitraum (GET auf /reisen). v3.84"""
+    from html import escape as e
+    try:
+        db = get_db(); cur = db.cursor()
+        cur.execute("SELECT kuerzel, klarname FROM mitarbeiter ORDER BY klarname")
+        ma = [((x["kuerzel"], x["klarname"]) if hasattr(x, "keys") else (x[0], x[1])) for x in cur.fetchall()]
+        cur.close(); db.close()
+    except Exception:
+        ma = []
+    opts = '<option value="">Alle Mitarbeiter</option>' + "".join(
+        f'<option value="{e(k)}"{" selected" if k == mitarbeiter else ""}>{e(n or k)} ({e(k)})</option>' for k, n in ma)
+    info = ""
+    if treffer is not None:
+        info = (f'<span style="font-size:13px;color:var(--muted)">{treffer} Reise{"" if treffer == 1 else "n"} gefunden · '
+                f'<a href="/reisen">zurücksetzen</a></span>')
+    return f"""<form method="get" action="/reisen" class="card" style="margin-bottom:16px">
+      <div class="card-body" style="display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap">
+        <div><label style="font-size:12px;color:var(--muted);display:block">Mitarbeiter</label>
+          <select name="mitarbeiter" style="padding:6px 8px;border:1px solid var(--border);border-radius:6px;background:white">{opts}</select></div>
+        <div><label style="font-size:12px;color:var(--muted);display:block">Reisezeitraum von</label>
+          <input type="date" name="von" value="{e(von)}" style="padding:6px 8px;border:1px solid var(--border);border-radius:6px"></div>
+        <div><label style="font-size:12px;color:var(--muted);display:block">bis</label>
+          <input type="date" name="bis" value="{e(bis)}" style="padding:6px 8px;border:1px solid var(--border);border-radius:6px"></div>
+        <button type="submit" class="btn btn-primary">🔍 Reisen suchen</button>
+        {info}
+      </div></form>"""
+
+
 @app.get("/reisen", response_class=HTMLResponse)
-def reisen_liste():
+def reisen_liste(mitarbeiter: str = "", von: str = "", bis: str = ""):
     try:
         db = get_db(); cur = db.cursor()
         today = date.today()
+        # v3.84: Suche nach Mitarbeiter und/oder Zeitraum (Reisen, die den Zeitraum berühren)
+        mitarbeiter = (mitarbeiter or "").strip()
+        von, bis = _datum_iso_oder_leer(von), _datum_iso_oder_leer(bis)
+        P = ph()
+        bedingungen, werte = [], []
+        if mitarbeiter:
+            bedingungen.append(f"r.code IN (SELECT reise_code FROM reise_mitarbeiter WHERE kuerzel = {P})")
+            werte.append(mitarbeiter)
+        if von:
+            bedingungen.append(f"r.rueckkehr >= {P}"); werte.append(von)
+        if bis:
+            bedingungen.append(f"r.abreise <= {P}"); werte.append(bis)
+        where_sql = ("WHERE " + " AND ".join(bedingungen)) if bedingungen else ""
         if is_postgres():
             cur.execute("""SELECT r.code, r.titel, r.abreise, r.rueckkehr,
                            STRING_AGG(rm.kuerzel, ', ' ORDER BY rm.kuerzel) as ma,
                            COUNT(DISTINCT rl.id) as laender_count,
-                           r.status, r.nachfolger_code
+                           r.status, r.nachfolger_code, r.abgeschlossen_am
                            FROM reisen r
                            LEFT JOIN reise_mitarbeiter rm ON rm.reise_code = r.code
                            LEFT JOIN reise_laender rl ON rl.reise_code = r.code
-                           GROUP BY r.code, r.titel, r.abreise, r.rueckkehr, r.status, r.nachfolger_code
-                           ORDER BY r.abreise DESC""")
+                           """ + where_sql + """
+                           GROUP BY r.code, r.titel, r.abreise, r.rueckkehr, r.status, r.nachfolger_code, r.abgeschlossen_am
+                           ORDER BY r.abreise DESC""", werte)
         else:
             cur.execute("""SELECT r.code, r.titel, r.abreise, r.rueckkehr,
                            GROUP_CONCAT(rm.kuerzel, ', ') as ma,
                            COUNT(DISTINCT rl.id) as laender_count,
-                           r.status, r.nachfolger_code
+                           r.status, r.nachfolger_code, r.abgeschlossen_am
                            FROM reisen r
                            LEFT JOIN reise_mitarbeiter rm ON rm.reise_code = r.code
                            LEFT JOIN reise_laender rl ON rl.reise_code = r.code
-                           GROUP BY r.code, r.titel, r.abreise, r.rueckkehr, r.status, r.nachfolger_code
-                           ORDER BY r.abreise DESC""")
+                           """ + where_sql + """
+                           GROUP BY r.code, r.titel, r.abreise, r.rueckkehr, r.status, r.nachfolger_code, r.abgeschlossen_am
+                           ORDER BY r.abreise DESC""", werte)
         rows = cur.fetchall()
         cur.close(); db.close()
 
@@ -8549,6 +8857,7 @@ def reisen_liste():
             ab = get(r,"abreise",2); zu = get(r,"rueckkehr",3)
             ma = get(r,"ma",4); lc = get(r,"laender_count",5)
             r_status = get(r,"status",6) or "aktiv"; r_folge = get(r,"nachfolger_code",7)
+            r_zu = get(r,"abgeschlossen_am",8)
             vma_ok = "✓" if lc and lc > 0 else '<span style="color:var(--amber)">–</span>'
             if r_status == "verschoben":
                 status_zelle = ('<span class="badge badge-gray">Verschoben</span>' +
@@ -8557,6 +8866,8 @@ def reisen_liste():
                 status_zelle = '<span class="badge badge-gray">Storniert</span>'
             else:
                 status_zelle = status(ab,zu)
+            if r_zu:
+                status_zelle = '<span class="badge badge-gray">🔒 Abgeschlossen</span>'
             zeilen += f"""<tr>
                 <td style="white-space:nowrap">{status_zelle}</td>
                 <td class="td-mono" style="font-weight:700">
@@ -8571,11 +8882,15 @@ def reisen_liste():
                 </td>
             </tr>"""
 
+        gefiltert = bool(mitarbeiter or von or bis)
+        leer_text = ('Keine Reisen gefunden – <a href="/reisen">Suche zurücksetzen</a>' if gefiltert
+                     else 'Keine Reisen – <a href="/reisen/neu">Erste Reise anlegen</a>')
         content = f"""
         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:20px">
           <h1 class="page-title" style="margin:0">Reisen</h1>
           <a href="/reisen/neu" class="btn btn-primary">+ Neue Reise</a>
         </div>
+        {reisen_suchbox_html(mitarbeiter, von, bis, len(rows) if gefiltert else None)}
         <div class="card">
           <div class="table-wrap"><table>
             <thead><tr>
@@ -8583,7 +8898,7 @@ def reisen_liste():
               <th>Mitarbeiter</th><th>VMA</th><th></th>
             </tr></thead>
             <tbody>
-              {zeilen or '<tr><td colspan="8"><div class="empty-state">Keine Reisen – <a href="/reisen/neu">Erste Reise anlegen</a></div></td></tr>'}
+              {zeilen or f'<tr><td colspan="8"><div class="empty-state">{leer_text}</div></td></tr>'}
             </tbody>
           </table></div>
         </div>"""
@@ -9996,6 +10311,7 @@ def reise_detail(code: str, request: Request):
                      f'<a href="/reise/{rcode}/absage" class="btn btn-secondary">🚫 Absagen / verschieben</a>')
         vorbereitung_html = vorb.banner_html(rcode) if ist_organisator(request) else ""
         content = f"""
+        {rab.reise_banner_html(rcode, ist_organisator(request))}
         {abw.banner_html(rcode)}{abw.vorgaenger_html(rcode)}
         {_aenderungs_banner_fuer_reise(rcode)}
         {_ueberschneidungs_banner_fuer_reise(rcode)}
@@ -10025,6 +10341,7 @@ def reise_detail(code: str, request: Request):
             <a href="/reise/{rcode}/bearbeiten" class="btn btn-secondary">✏ Bearbeiten</a>
             <a href="/reise/{rcode}/land/neu" class="btn btn-secondary">🌍 + Land</a>
             {abw_knopf}
+            {rab.reise_knopf_html(rcode, ist_organisator(request))}
           </div>
         </div>
 
@@ -11859,6 +12176,52 @@ def mail_diagnose_starten(request: Request):
     except Exception as ex:
         erg = {"zeilen": [("fehler", "Diagnose abgebrochen: %s" % ex)], "fazit": []}
     return HTMLResponse(_mail_diagnose_seite(erg))
+
+
+def _nur_organisator_seite():
+    return HTMLResponse(shell("Kein Zugriff", '<div class="alert alert-err">Nur Organisatoren.</div>'), status_code=403)
+
+
+@app.get("/einstellungen/reisen-abschliessen", response_class=HTMLResponse)
+def reisen_abschliessen_anzeigen(request: Request, behalten: str = rab.STANDARD_BEHALTEN):
+    """Sammel-Abschluss alter Reisen mit Vorschau (v3.86). Löscht nichts."""
+    if not ist_organisator(request):
+        return _nur_organisator_seite()
+    return HTMLResponse(shell("Reisen abschließen", rab.seite_html(behalten), "einstellungen"))
+
+
+@app.post("/einstellungen/reisen-abschliessen", response_class=HTMLResponse)
+async def reisen_abschliessen_ausfuehren(request: Request):
+    if not ist_organisator(request):
+        return _nur_organisator_seite()
+    form = await request.form()
+    behalten_text = (form.get("behalten") or "").strip()
+    codes = [str(c) for c in form.getlist("codes")]
+    try:
+        erg = rab.abschliessen(codes, set(rab.codes_aus_text(behalten_text)))
+    except Exception as ex:
+        return HTMLResponse(shell("Fehler", f'<div class="alert alert-err">{ex}</div>', "einstellungen"))
+    meldung = "%d Reise%s abgeschlossen: %s." % (erg["n"], "" if erg["n"] == 1 else "n", ", ".join(erg["codes"]) or "–")
+    if erg["abgelehnt"]:
+        meldung += " Nicht abgeschlossen (nicht erlaubt oder schon zu): %s." % ", ".join(erg["abgelehnt"])
+    from html import escape as _he
+    return HTMLResponse(shell("Reisen abschließen", rab.seite_html(behalten_text, _he(meldung)), "einstellungen"))
+
+
+@app.post("/reise/{code}/abschliessen")
+def reise_abschliessen(code: str, request: Request):
+    if not ist_organisator(request):
+        return _nur_organisator_seite()
+    rab.einzeln_abschliessen(code.upper())
+    return RedirectResponse(f"/reise/{code.upper()}", status_code=303)
+
+
+@app.post("/reise/{code}/wieder-oeffnen")
+def reise_wieder_oeffnen(code: str, request: Request):
+    if not ist_organisator(request):
+        return _nur_organisator_seite()
+    rab.wieder_oeffnen(code.upper())
+    return RedirectResponse(f"/reise/{code.upper()}", status_code=303)
 
 
 @app.get("/einstellungen/kalender-antworten", response_class=HTMLResponse)
@@ -14398,6 +14761,17 @@ def _vs_kein_zugriff():
                         status_code=403)
 
 
+def _vs_selbst_sperre(request: Request, rcode: str, kuerzel: str):
+    """v3.84: Ein Organisator erfasst, bewertet oder ändert keinen Vorschuss und keine Rückgabe für sich selbst.
+    Gibt eine fertige Antwortseite zurück (oder None, wenn alles in Ordnung ist)."""
+    t = pr.vorschuss_selbst_text(request.session.get("kuerzel"), kuerzel)
+    if not t:
+        return None
+    return HTMLResponse(shell("Nicht möglich", f'<div class="alert alert-err">{t}</div>'
+                              f'<a href="/reise/{_bw_e(rcode)}/vorschuss" class="btn btn-secondary">← Zurück</a>'),
+                        status_code=403)
+
+
 def _vs_abrechnung_html(code: str, erg: dict) -> str:
     """Abrechnung je Mitarbeiter und Währung."""
     out = ""
@@ -14526,8 +14900,10 @@ def vorschuss_uebersicht(request: Request, code: str, ok: str = ""):
                if zeilen else '<div class="empty-state" style="padding:14px">Noch keine Buchungen.</div>')
         karten += f"""<div class="card" style="margin-bottom:16px">
           <div class="card-header"><span class="card-title">👤 {_bw_e(name)} <span style="color:var(--muted);font-weight:400">({_bw_e(k)})</span></span>
-            <span><a href="/reise/{rcode}/vorschuss/neu?kuerzel={_bw_e(k)}&art=auszahlung" class="btn btn-primary btn-sm">+ Auszahlung</a>
-            <a href="/reise/{rcode}/vorschuss/neu?kuerzel={_bw_e(k)}&art=rueckgabe" class="btn btn-secondary btn-sm">+ Rückgabe</a></span></div>
+            {('<span style="font-size:12px;color:var(--muted)">Eigener Vorschuss: bitte einen anderen Organisator erfassen lassen</span>'
+              if k == request.session.get("kuerzel") else
+              f'<span><a href="/reise/{rcode}/vorschuss/neu?kuerzel={_bw_e(k)}&art=auszahlung" class="btn btn-primary btn-sm">+ Auszahlung</a> '
+              f'<a href="/reise/{rcode}/vorschuss/neu?kuerzel={_bw_e(k)}&art=rueckgabe" class="btn btn-secondary btn-sm">+ Rückgabe</a></span>')}</div>
           {tab}</div>"""
     content = f"""{_BW_CSS}
     <div style="display:flex;align-items:center;gap:12px;margin-bottom:16px;flex-wrap:wrap">
@@ -14583,6 +14959,9 @@ def vorschuss_neu(request: Request, code: str, kuerzel: str = "", art: str = "au
     rcode = code.upper()
     if art not in ("auszahlung", "rueckgabe"):
         art = "auszahlung"
+    gesperrt = _vs_selbst_sperre(request, rcode, kuerzel)
+    if gesperrt:
+        return gesperrt
     db = get_db()
     try:
         if not _vs_pruefe_reise_und_person(db, rcode, kuerzel):
@@ -14607,6 +14986,9 @@ def vorschuss_bearbeiten(request: Request, code: str, bid: int):
         db.close()
     if not d or d["reise_code"] != rcode or d["art"] not in ("auszahlung", "rueckgabe"):
         return RedirectResponse(f"/reise/{rcode}/vorschuss", status_code=303)
+    gesperrt = _vs_selbst_sperre(request, rcode, d["kuerzel"])
+    if gesperrt:
+        return gesperrt
     if d["status"] != "offen":
         return RedirectResponse(f"/vorschuss/{bid}", status_code=303)
     return HTMLResponse(shell("Vorschuss", _vs_org_form_seite(rcode, d, [], bid, name, request.session.get("klarname") or request.session.get("kuerzel") or ""), "reisen"))
@@ -14626,6 +15008,9 @@ async def vorschuss_speichern(request: Request, code: str):
     except ValueError:
         bid = None
     kuerzel = (form.get("kuerzel") or "").strip()
+    gesperrt = _vs_selbst_sperre(request, rcode, kuerzel)
+    if gesperrt:
+        return gesperrt
     d = _vs_form_aus_request(form, art)
     d.update({"reise_code": rcode, "kuerzel": kuerzel, "version": 1,
               "aussteller_kuerzel": request.session.get("kuerzel"),
@@ -14667,6 +15052,10 @@ def vorschuss_loeschen(request: Request, code: str, bid: int):
     db = get_db()
     try:
         d = vs.laden(db, bid)
+        if d:
+            gesperrt = _vs_selbst_sperre(request, rcode, d["kuerzel"])
+            if gesperrt:
+                return gesperrt
         if d and d["reise_code"] == rcode and d["status"] == "offen":
             vs.loeschen(db, bid)
             db.commit()
@@ -14685,6 +15074,9 @@ def vorschuss_korrektur(request: Request, code: str, bid: int):
         d = vs.laden(db, bid)
         if not d or d["reise_code"] != rcode or d["art"] not in ("auszahlung", "rueckgabe"):
             return RedirectResponse(f"/reise/{rcode}/vorschuss", status_code=303)
+        gesperrt = _vs_selbst_sperre(request, rcode, d["kuerzel"])
+        if gesperrt:
+            return gesperrt
         try:
             neu = vs.korrektur_starten(db, bid)
             db.commit()
@@ -14707,6 +15099,9 @@ async def vorschuss_bewerten(request: Request, code: str):
         return _vs_kein_zugriff()
     rcode = code.upper()
     form = await request.form()
+    gesperrt = _vs_selbst_sperre(request, rcode, (form.get("kuerzel") or "").strip())
+    if gesperrt:
+        return gesperrt
     db = get_db()
     try:
         vs.belege_bewerten(db, rcode, (form.get("kuerzel") or "").strip(),
@@ -14885,8 +15280,11 @@ def _vorschuss_todo_laden() -> list:
                             LEFT JOIN reisen r ON r.code = b.reise_code WHERE b.status != 'ersetzt'""")
             reisen = cur.fetchall(); cur.close()
             heute = date.today()
+            zu_codes = rab.abgeschlossene_codes()
             for r in reisen:
                 code = r[0] if isinstance(r, tuple) else r["reise_code"]
+                if code in zu_codes:
+                    continue
                 titel = r[1] if isinstance(r, tuple) else r["titel"]
                 rk = r[2] if isinstance(r, tuple) else r["rueckkehr"]
                 try:
@@ -15325,7 +15723,7 @@ def kk_ausland_laden(status: str = "offen", reise: str = "") -> list:
     bedingung = _KK_AUSLAND_WHERE
     params = []
     if status == "offen":
-        bedingung += " AND b.kk_abrechnung_datum IS NULL"
+        bedingung += " AND b.kk_abrechnung_datum IS NULL AND " + rab.sql_beleg_reise_offen("b")
     elif status == "erledigt":
         bedingung += " AND b.kk_abrechnung_datum IS NOT NULL"
     if reise:
@@ -15345,7 +15743,8 @@ def kk_ausland_laden(status: str = "offen", reise: str = "") -> list:
 def kk_ausland_offen_anzahl() -> int:
     db = get_db(); cur = db.cursor()
     try:
-        cur.execute(f"SELECT COUNT(*) FROM belege b WHERE {_KK_AUSLAND_WHERE} AND b.kk_abrechnung_datum IS NULL")
+        cur.execute(f"SELECT COUNT(*) FROM belege b WHERE {_KK_AUSLAND_WHERE} AND b.kk_abrechnung_datum IS NULL "
+                    f"AND {rab.sql_beleg_reise_offen('b')}")
         return int(cur.fetchone()[0])
     finally:
         cur.close(); db.close()
@@ -15658,6 +16057,8 @@ def einstellungen_uebersicht(request: Request):
          "für alle Mitarbeiter oder nur für einen.", "/einstellungen/reise-pdfs"),
         ("🔧", "Mail-Diagnose", "Prüft den Mail-Postausgang Schritt für Schritt (es wird keine Mail gesendet).",
          "/einstellungen/mail-diagnose"),
+        ("🔒", "Reisen abschließen", "Alte Reisen (bis Ende 2026) abschließen: ihre Aufgaben und Warnungen verschwinden, nichts wird gelöscht. "
+         "Ausgewählte Reisen bleiben offen, jede Reise lässt sich wieder öffnen.", "/einstellungen/reisen-abschliessen"),
         ("🧹", "Kalender-Antworten aufräumen", "Alte „Accepted: …“-Antworten auf Einladungen und Abwesenheitsnotizen, die als Beleg abgelegt wurden, "
          "auflisten und löschen.", "/einstellungen/kalender-antworten"),
         ("📖", "Dokumentation", "Handbuch für Reisende und Organisatoren, alle Einstellungen und Funktionen – "
