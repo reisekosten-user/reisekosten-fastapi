@@ -10,6 +10,7 @@ beide Uhrzeiten naiv wie Berlin-Zeit behandelt, entstehen bis zu mehrstündige
 Fehler bei der Frage "ist der Flug schon gelandet?".
 """
 from __future__ import annotations
+import re
 from datetime import date, datetime, timedelta, timezone
 
 
@@ -94,20 +95,75 @@ def checkin_nach_ankunft(ci_zeit: str, angenommen: bool, ankuenfte) -> tuple:
     return _hhmm(letzte + 1), "ab " + _hhmm(letzte)
 
 
-def hotel_zeit_zu_utc(datum: date | None, zeit: str | None, land_code) -> datetime | None:
-    """Hotel-Uhrzeit (Ortszeit des Hotels) als UTC. Bekanntes Hotelland -> Zeitzone des Landes samt
-    Sommer-/Winterzeit; sonst wie bisher der MESZ-Rückfall von segment_zeit_zu_utc."""
+def hotel_zeit_zu_utc(datum: date | None, zeit: str | None, land_code, lat=None, lon=None) -> datetime | None:
+    """Uhrzeit eines Hotels oder Termins (Ortszeit des Ortes) als UTC, mit Sommer-/Winterzeit. Länder mit mehreren Zeitzonen
+    (USA, Kanada, Australien …): Zone aus den Koordinaten (lat/lon). Sonst Zone des Landes; unbekanntes Land ohne Koordinaten:
+    deutsche Zeit (Rückfall von segment_zeit_zu_utc)."""
     if not datum or not zeit:
         return None
     import mod_zeitzone as zz
     code = str(land_code or "").strip().upper()[:2]
-    if code in zz.LAND_ZONE:
+    if code in zz.LAND_ZONE or (lat is not None and lon is not None):
         try:
             h, m = str(zeit).split(":")[:2]
-            return zz.instant(datum, int(h) * 60 + int(m), zz.land_zone(code))
+            return zz.instant(datum, int(h) * 60 + int(m), zz.zone_fuer_ort(code, lat, lon))
         except Exception:
             pass
     return segment_zeit_zu_utc(datum, zeit, None)
+
+
+def _datum_roh(wert) -> date | None:
+    """'15.12.2026', '2026-12-15' oder date/datetime -> date."""
+    if isinstance(wert, datetime):
+        return wert.date()
+    if isinstance(wert, date):
+        return wert
+    t = str(wert or "").strip()
+    for fmt in ("%d.%m.%Y", "%Y-%m-%d", "%d.%m.%y"):
+        try:
+            return datetime.strptime(t[:10], fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def offset_text(delta: timedelta) -> str:
+    """timedelta -> '+02:00' / '-05:00' / '+05:30'."""
+    minuten = int(delta.total_seconds() // 60)
+    vz = "-" if minuten < 0 else "+"
+    minuten = abs(minuten)
+    return "%s%02d:%02d" % (vz, minuten // 60, minuten % 60)
+
+
+def offset_aus_koordinaten(datum, zeit, lat, lon, land_code=None) -> str | None:
+    """UTC-Offset ('+02:00') der Ortszeit an diesem Ort, Datum und dieser Uhrzeit (mit Sommer-/Winterzeit) oder None."""
+    d = _datum_roh(datum)
+    m = re.match(r"^\s*(\d{1,2}):(\d{2})", str(zeit or ""))
+    if not d or not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+        return None
+    import mod_zeitzone as zz
+    zone = zz.zone_aus_koordinaten(lat, lon) if (lat is not None and lon is not None) else None
+    if zone is None:
+        return None
+    lokal = datetime(d.year, d.month, d.day, int(m.group(1)), int(m.group(2)), tzinfo=zone)
+    return offset_text(lokal.utcoffset())
+
+
+def segment_korrigiert(s):
+    """Kopie eines Flug-/Bahn-Segments, bei der abreise_utc_offset und ankunft_utc_offset aus den Koordinaten von Abflug- und
+    Zielort berechnet sind (echte Zeitzone samt Sommer-/Winterzeit, auch in Ländern mit mehreren Zonen). Die Belegerkennung
+    schätzt den Offset aus eigenem Wissen und irrt sich dabei gelegentlich. Fehlen Koordinaten oder Zeit, oder ist die Zone nicht
+    bestimmbar, bleibt der Offset der Belegerkennung."""
+    if not isinstance(s, dict):
+        return s
+    neu = dict(s)
+    for feld, lat, lon, datum, zeit, ersatz in (
+            ("abreise_utc_offset", "von_lat", "von_lon", "abreise_datum", "abreise_zeit", None),
+            ("ankunft_utc_offset", "nach_lat", "nach_lon", "ankunft_datum", "ankunft_zeit", "abreise_datum")):
+        off = offset_aus_koordinaten(s.get(datum) or (s.get(ersatz) if ersatz else None), s.get(zeit), s.get(lat), s.get(lon))
+        if off:
+            neu[feld] = off
+    return neu
 
 
 def utc_offset_parsen(offset_str: str | None) -> timedelta | None:
@@ -138,9 +194,10 @@ def segment_zeit_zu_utc(datum: date | None, zeit: str | None,
     """
     Wandelt ein Datum+Uhrzeit-Paar aus einem Segment (Ortszeit!) in ein
     UTC-aware datetime um. Fehlt der Offset (z.B. bei älteren, vor dieser
-    Funktion analysierten Belegen), wird ersatzweise MESZ (+02:00) als
-    Rückfall angenommen – ungenau, aber deutlich besser als eine Zeitzone
-    komplett zu ignorieren.
+    Funktion analysierten Belegen), wird ersatzweise deutsche Zeit (Europe/Berlin,
+    mit Sommer- und Winterzeit des jeweiligen Datums) angenommen – ungenau, aber
+    deutlich besser als eine Zeitzone komplett zu ignorieren. (Bis v3.88 stand hier
+    fest +02:00, das war im Winter eine Stunde zu früh.)
     """
     if not datum or not zeit:
         return None
@@ -150,5 +207,6 @@ def segment_zeit_zu_utc(datum: date | None, zeit: str | None,
         return None
     offset = utc_offset_parsen(utc_offset)
     if offset is None:
-        offset = timedelta(hours=2)  # Rückfall: MESZ
+        from zoneinfo import ZoneInfo
+        return naiv.replace(tzinfo=ZoneInfo("Europe/Berlin")).astimezone(timezone.utc)   # Rückfall: deutsche Zeit
     return naiv.replace(tzinfo=timezone(offset))

@@ -22,7 +22,7 @@ import re
 from html import escape as _esc
 
 # Für diese App-Version wurde das Handbuch zuletzt inhaltlich geprüft.
-DOKU_GEPRUEFT_FUER = "3.88"
+DOKU_GEPRUEFT_FUER = "3.90"
 
 TEILE = {
     "A": "Teil A – Anleitung für Reisende",
@@ -770,6 +770,7 @@ KAPITEL = [
               "Die Termine sind danach unabhängig: Änderungen oder Löschen gelten nur für die jeweilige Reise."),
         ("h3", "Reiseplan"),
         ("p", "**🗺 Reiseplan** zeigt alle Flüge, Züge und Termine in zeitlicher Reihenfolge. Zwei PDF-Varianten: „für Reisemappe Mitarbeiter“ (mit Anlagen) und „zum Emailversand“ (ohne Buchungscodes, nie mit Anlagen). Mehr dazu im Kapitel „Reisemappe, Reise-PDFs und A1-Bescheinigung“. Das PDF ist bewusst schlicht gehalten: hellblaues Tagesband, Uhrzeit links mit Zeitleiste, vor jedem Ereignis ein kleines Piktogramm (Flug, Bahn, Auto, Hotel, Parken, Termin …), Typ als kleiner grauer Text; oben rechts steht das Logo (Datei `static/logo3.png`), unten Stand und Seitenzahl."),
+        ("p", "**Zeitzonen im Reiseplan und auf der Karte:** Uhrzeiten von Terminen und Hotels sind **Ortszeit des Ortes**, Abflug- und Ankunftszeiten von Flügen und Zügen Ortszeit von Abflug- bzw. Zielort. In Ländern mit mehreren Zeitzonen (USA, Kanada, Australien, Brasilien, Mexiko, Russland …) bestimmt die App die Zone aus den **Koordinaten** des Ortes, einschließlich Sommer- und Winterzeit (Beispiel: 07:00 in New York = 13:00 deutsche Zeit, 07:00 in Los Angeles = 16:00). Die Karte zeigt „Ortszeit / DE-Zeit“. Hat ein Ort keine Koordinaten, gilt die Hauptzone des Landes."),
         ("p", "**Hotelzeiten:** Steht im Hotelbeleg keine Check-in- oder Check-out-Zeit, nimmt die App **Check-in 16:00** und **Check-out 10:00** an (jeweils Ortszeit des Hotels). Im Reiseplan, im Tagesablauf und in der Outlook-Einladung steht dann „ab 16:00“ bzw. „bis 10:00“. Eine Zeit aus dem Beleg wird unverändert angezeigt. Geht am Check-out-Tag **früher** ein Flug, ein Zug oder ein Mietwagen ab, steht der Check-out davor („vor 07:00“); landet am Check-in-Tag **später** ein Flug oder Zug am Hotelort, steht der Check-in danach („ab 19:05“). Flüge an anderen Orten ändern daran nichts."),
         ("p", "**Doppelte Belege:** Liegt dasselbe Hotel mehrfach vor (zum Beispiel Buchungsbestätigung und Rechnung oder zweimal hochgeladen), zeigt der Reiseplan es nur **einmal**: gleiche An- und Abreise und ähnlicher Hotelname oder gleicher Buchungscode gelten als ein Aufenthalt. Zeiten aus dem Beleg, Adresse und Buchungscode werden aus allen Belegen ergänzt. Verschiedene Hotels mit gleichen Daten und zwei getrennte Aufenthalte im selben Hotel bleiben getrennt."),
         ("h3", "Änderungen und Umbuchungen"),

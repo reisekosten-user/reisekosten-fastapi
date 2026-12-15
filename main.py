@@ -29,7 +29,7 @@ import mod_vorschuss as vs
 import mod_kalender as kal
 import mod_zuschlag as zs
 import mod_zeitzone as zeitzone
-from mod_zeit import (hotel_zeit, hotel_zeit_zu_utc, HOTEL_CHECKIN_STANDARD, HOTEL_CHECKOUT_STANDARD,
+from mod_zeit import (segment_korrigiert, hotel_zeit, hotel_zeit_zu_utc, HOTEL_CHECKIN_STANDARD, HOTEL_CHECKOUT_STANDARD,
                       ort_passt, checkout_vor_abreise, checkin_nach_ankunft)
 import mod_laender
 import mod_a1
@@ -138,6 +138,11 @@ mod_doku.SESSION_QUELLE = SESSION_SECRET_HERKUNFT      # für die Prüfung der E
 # "zeit" = Datum und Uhrzeit der Auslieferung (Ortszeit), "aenderungen" = 2-3 kurze Zeilen
 # zur Vorgängerversion. APP_VERSION wird automatisch aus dem obersten Eintrag gelesen.
 VERSIONEN = [
+    {"version": "3.90", "zeit": "2026-12-15 08:00", "aenderungen": [
+        "Zeitzonen in Ländern mit mehreren Zonen (USA, Kanada, Australien, Brasilien, Mexiko, Russland …): Die Ortszeit richtet sich jetzt nach dem Ort (Koordinaten), nicht nach der Hauptzone des Landes. Beispiel: Termin 07:00 in Los Angeles = 16:00 deutsche Zeit, in New York 13:00. Das gilt für Termine, Hotels (Check-in/-out) sowie Flüge und Züge (Abflug- und Zielort), jeweils mit Sommer- und Winterzeit. Wirkt auf die Karte (DE-Zeit im Popup, aktueller Standort), den Kalender, den Flugalarm und die Reisevorbereitung. Die von der Belegerkennung geschätzte UTC-Angabe im Flugbeleg wird dabei durch die berechnete ersetzt.",
+        "Neu in requirements.txt: tzfpy (Zeitzone aus Koordinaten). Fehlt die Bibliothek oder ein Ort ohne Koordinaten, gilt wie bisher die Hauptzone des Landes."]},
+    {"version": "3.89", "zeit": "2026-12-15 07:10", "aenderungen": [
+        "Fehler behoben: Auf der Karte zeigte das Popup bei Terminen im Ausland eine falsche „DE-Zeit“ (Beispiel: Termin 07:00 Ortszeit in Pennsylvania stand als 06:00 DE-Zeit statt 13:00). Termin-Uhrzeiten gelten jetzt als Ortszeit des Termin-Landes, mit Sommer- und Winterzeit. Fehlt eine Zeitzone, wird deutsche Zeit mit Sommer-/Winterzeit angenommen (bisher fest +2 Std., im Winter eine Stunde zu früh)."]},
     {"version": "3.88", "zeit": "2026-12-14 23:50", "aenderungen": [
         "Neu: Einwilligung in die digitale Zusendung (DSGVO), am Tablet unterschreiben (Einstellungen › Einwilligung). Gilt für die dort gespeicherten E-Mail-Adressen, auch private; Widerruf jederzeit. Schalter „Pflicht“ (Standard aus): Ist er an, gehen Portal-Link, Zusatzbeleg-Mail und Abrechnungs-Aufforderung im Echtbetrieb nur an Adressen mit gültiger Einwilligung.",
         "Neu: Quittung bei Barauszahlung. Ein anderer Organisator trägt den Betrag ein, der Reisende quittiert am Tablet. Eine nicht quittierte Barauszahlung sperrt die Übergabe an Habel; die Quittung geht als PDF mit.",
@@ -7741,6 +7746,7 @@ def aktuelle_position_ermitteln(reise_code: str, db, debug: bool = False):
         except Exception:
             continue
         for idx_diag, s in enumerate(segs):
+            s = segment_korrigiert(s)       # Offsets aus den Flughafen-Koordinaten (echte Zeitzone, Sommer-/Winterzeit)
             d_ab = _datum_parsen(s.get("abreise_datum"))
             d_an = _datum_parsen(s.get("ankunft_datum"))
             if debug:
@@ -7878,9 +7884,9 @@ def aktuelle_position_ermitteln(reise_code: str, db, debug: bool = False):
         # Hotellands (v3.60, mit Sommer-/Winterzeit); ist das Land unbekannt, bleibt der
         # frühere Rückfall auf MESZ, damit der Vergleich mit den UTC-bewussten Flug-/Bahnzeiten
         # trotzdem konsistent bleibt.
-        dt = hotel_zeit_zu_utc(d, ci_zeit, land)
+        dt = hotel_zeit_zu_utc(d, ci_zeit, land, hotel_lat, hotel_lon)
         if dt is None: continue
-        dt_checkout = hotel_zeit_zu_utc(d_checkout, co_zeit, land) if d_checkout else None
+        dt_checkout = hotel_zeit_zu_utc(d_checkout, co_zeit, land, hotel_lat, hotel_lon) if d_checkout else None
 
         # WICHTIG (allgemeingültig, nicht nur "am selben Tag"): Die
         # Check-in-Uhrzeit ist oft nur ein GENERISCHER Standardwert (z.B.
@@ -7926,7 +7932,8 @@ def aktuelle_position_ermitteln(reise_code: str, db, debug: bool = False):
         t_land = (g("land_code",6) or "").upper() or None
         t_ort = g("ort",7)
         if not d or not t_land: continue
-        dt = segment_zeit_zu_utc(d, t_zeit, None)
+        # Die Termin-Uhrzeit ist Ortszeit des Termin-Landes (nicht deutsche Zeit): mit Zone und Sommer-/Winterzeit umrechnen
+        dt = hotel_zeit_zu_utc(d, t_zeit, t_land, t_lat, t_lon)
         if dt is None or dt > jetzt: continue
         zeit_lokal = f"{d.strftime('%d.%m.')} {t_zeit}"
         kandidaten.append((dt, (float(t_lat), float(t_lon)), t_land, titel_t,
@@ -7986,7 +7993,7 @@ def aktuelle_position_ermitteln(reise_code: str, db, debug: bool = False):
             except (TypeError, ValueError):
                 hotel_koord2 = None
             if not d: continue
-            dt_hotel = hotel_zeit_zu_utc(d, ci_zeit, hotel_land)
+            dt_hotel = hotel_zeit_zu_utc(d, ci_zeit, hotel_land, h_lat, h_lon)
             if dt_hotel is None: continue
             # WICHTIG – dieselbe Korrektur wie bei "Last" (herkunft): die
             # Check-in-Zeit ist oft nur ein genereller Standardwert. Gibt es
@@ -7994,7 +8001,7 @@ def aktuelle_position_ermitteln(reise_code: str, db, debug: bool = False):
             # erst Zwischenstopp, dann Weiterflug zum Hotel-Ort), kann der
             # Reisende unmöglich vorher schon einchecken – sonst würde "Next:"
             # fälschlich das Hotel VOR dem eigentlich nächsten Flug zeigen.
-            dt_checkout = hotel_zeit_zu_utc(d_checkout, co_zeit, hotel_land) if d_checkout else None
+            dt_checkout = hotel_zeit_zu_utc(d_checkout, co_zeit, hotel_land, h_lat, h_lon) if d_checkout else None
             fenster_ende = dt_checkout or (dt_hotel + timedelta(hours=24))
             spaeteste_ankunft = max(
                 (s["dt_an"] for s in segmente
@@ -8008,15 +8015,16 @@ def aktuelle_position_ermitteln(reise_code: str, db, debug: bool = False):
         cur2.close()
 
         cur3 = db.cursor()
-        cur3.execute(f"""SELECT datum, uhrzeit_von, titel, typ
+        cur3.execute(f"""SELECT datum, uhrzeit_von, titel, typ, land_code, lat, lon
             FROM termine WHERE reise_code={P} AND lat IS NOT NULL""", (reise_code,))
         for row in cur3.fetchall():
             g = lambda k,i: row[k] if hasattr(row,'keys') else row[i]
             d = _datum_parsen(g("datum",0))
             t_zeit = g("uhrzeit_von",1) or "09:00"
             titel_t = g("titel",2) or "Termin"
+            t_land_n = (g("land_code",4) or "").upper() or "DE"
             if not d: continue
-            dt_t = segment_zeit_zu_utc(d, t_zeit, None)
+            dt_t = hotel_zeit_zu_utc(d, t_zeit, t_land_n, g("lat",5), g("lon",6))       # Ortszeit des Termin-Ortes
             if dt_t and dt_t > jetzt:
                 kommende_kandidaten.append((dt_t, "Termin", titel_t, f"{d.strftime('%d.%m.')} {t_zeit}"))
         cur3.close()
@@ -9423,6 +9431,7 @@ def _segment_ueberschneidungen(reise_code: str) -> list:
         except Exception:
             continue
         for idx, s in enumerate(ki.get("segmente") or []):
+            s = segment_korrigiert(s)
             d = _datum_parsen(s.get("abreise_datum"))
             if not d:
                 continue

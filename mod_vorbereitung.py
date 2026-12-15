@@ -22,7 +22,7 @@ from datetime import date, datetime, timedelta
 from html import escape as e
 
 from mod_db import get_db, ph, is_postgres
-from mod_zeit import segment_zeit_zu_utc
+from mod_zeit import segment_zeit_zu_utc, segment_korrigiert
 
 TABELLE = "reise_hinweis_aus"
 NACHT_VON, NACHT_BIS = "23:00", "05:00"     # Nachtfenster (Ortszeit des Abflugs)
@@ -180,6 +180,7 @@ def daten_laden(rcode: str) -> dict | None:
                     out["mietwagen"].append({"von": pv, "bis": pb or pv})
                 continue
             for s in segs:
+                s = segment_korrigiert(s)
                 d_ab = _d(s.get("abreise_datum"))
                 if not d_ab:
                     continue

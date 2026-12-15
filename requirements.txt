@@ -12,3 +12,4 @@ boto3==1.42.87
 Babel==2.17.0
 itsdangerous==2.2.0
 tzdata==2025.2
+tzfpy==2.2.0

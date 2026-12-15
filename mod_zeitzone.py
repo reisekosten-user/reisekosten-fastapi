@@ -93,6 +93,55 @@ def land_zone(land_code) -> ZoneInfo:
     return _zone(land_zone_name(land_code))
 
 
+# Länder mit mehreren Zeitzonen: dort entscheidet der Ort (Koordinaten), nicht das Land.
+MEHRZONEN_LAENDER = {"US", "CA", "AU", "BR", "MX", "RU", "AR", "ID", "KZ", "CL", "ES", "PT", "NZ", "MN", "CD", "GL", "EC",
+                     "PG", "FM", "KI", "UA"}
+_koord_cache: dict = {}
+
+
+def koordinaten_zone_verfuegbar() -> bool:
+    """Ist die Bibliothek tzfpy (Zeitzone aus Koordinaten) installiert? Ohne sie gilt überall die Hauptzone des Landes."""
+    try:
+        import tzfpy  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def zone_aus_koordinaten(lat, lon):
+    """ZoneInfo für einen Ort (Breite, Länge) oder None (Koordinaten fehlen/ungültig, offenes Meer, Bibliothek fehlt)."""
+    try:
+        la, lo = float(lat), float(lon)
+    except (TypeError, ValueError):
+        return None
+    if not (-90 <= la <= 90 and -180 <= lo <= 180) or (la == 0 and lo == 0):
+        return None
+    schluessel = (round(la, 2), round(lo, 2))
+    if schluessel in _koord_cache:
+        return _koord_cache[schluessel]
+    zone = None
+    try:
+        from tzfpy import get_tz
+        name = get_tz(lo, la)
+        if name and not name.startswith("Etc/"):
+            zone = ZoneInfo(_ERSATZ.get(name, name))
+    except Exception:
+        zone = None
+    _koord_cache[schluessel] = zone
+    return zone
+
+
+def zone_fuer_ort(land_code=None, lat=None, lon=None) -> ZoneInfo:
+    """Ortszeit-Zone eines Ortes. Länder mit mehreren Zonen (USA, Kanada, Australien, Brasilien, Mexiko, Russland …) und unbekannte
+    Länder: aus den Koordinaten. Länder mit einer Zone: die Zone des Landes. Ohne brauchbare Koordinaten: Hauptzone des Landes."""
+    code = (str(land_code or "")).strip().upper()[:2]
+    if lat is not None and lon is not None and (not code or code in MEHRZONEN_LAENDER or code not in LAND_ZONE):
+        z = zone_aus_koordinaten(lat, lon)
+        if z is not None:
+            return z
+    return land_zone(code or "DE")
+
+
 def zone_normalisieren(code, land_code=None):
     """Eingabe aus dem Formular -> None (= Ortszeit) oder gültiger Code ('de' / IANA aus ZONEN).
     Unbekanntes wird zu Ortszeit. 'de' an einem Tag in Deutschland ist Ortszeit."""

@@ -45,7 +45,7 @@ from datetime import date, datetime, timedelta, timezone
 from urllib.parse import quote_plus
 
 from mod_db import get_db, ph, is_postgres
-from mod_zeit import utc_offset_parsen, hotel_zeit, HOTEL_CHECKIN_STANDARD, HOTEL_CHECKOUT_STANDARD
+from mod_zeit import utc_offset_parsen, segment_korrigiert, offset_aus_koordinaten, hotel_zeit, HOTEL_CHECKIN_STANDARD, HOTEL_CHECKOUT_STANDARD
 from mod_beleg import _namens_tokens
 import mod_mail
 from mod_mail import sende_mail
@@ -406,6 +406,7 @@ def _segment_ereignisse(beleg: dict, ankuenfte: list, probleme: list) -> list:
     reisender = beleg.get("reisender") or ki.get("reisender") or ""
     out = []
     for idx, s in enumerate(ki.get("segmente") or []):
+        s = segment_korrigiert(s)            # Offsets aus den Koordinaten von Abflug- und Zielort
         art = beleg.get("transportart") or "Flug"
         if art == "Flug" and (_BAHN_WORT.search(str(s.get("transport_name") or "")) or segment_ist_zug(s, art)):
             art = "Bahn"                                     # Zug mit LH-Nummer in einem Flugbeleg (v3.75: je Segment)
@@ -536,8 +537,10 @@ def _termin_ereignisse(termine: list, ankuenfte: list) -> list:
             if naiv_bis is None or naiv_bis <= naiv:
                 naiv_bis = naiv + timedelta(hours=1)
             offset = None
+            if t.get("lat") is not None and t.get("lon") is not None:      # Zone des Termin-Ortes aus den Koordinaten
+                offset = offset_aus_koordinaten(d, t.get("uhrzeit_von"), t.get("lat"), t.get("lon"))
             frueher = [a for a in ankuenfte if a[0] <= naiv]
-            if frueher:
+            if offset is None and frueher:
                 offset = max(frueher, key=lambda a: a[0])[1]
             utc_ab, geschaetzt = naiv_zu_utc(naiv, offset)
             utc_an, _ = naiv_zu_utc(naiv_bis, offset)
@@ -882,12 +885,12 @@ def _lade_soll(cur, code: str) -> dict | None:
     hotels = [{k: _g(h, k, i) for i, k in enumerate(hotel_spalten)} for h in cur.fetchall()]
     ereignisse += _hotel_ereignisse(hotels, probleme)
     cur.execute("SELECT id, datum, uhrzeit_von, uhrzeit_bis, titel, typ, ort, ansprechpartner, telefon, notiz, land_code, "
-                "serie_id FROM termine WHERE reise_code=" + P + " ORDER BY datum, uhrzeit_von", (code,))
+                "serie_id, lat, lon FROM termine WHERE reise_code=" + P + " ORDER BY datum, uhrzeit_von", (code,))
     termine = []
     for t in cur.fetchall():
         termine.append({k: _g(t, k, i) for i, k in enumerate(
             ("id", "datum", "uhrzeit_von", "uhrzeit_bis", "titel", "typ", "ort", "ansprechpartner",
-             "telefon", "notiz", "land_code", "serie_id"))})
+             "telefon", "notiz", "land_code", "serie_id", "lat", "lon"))})
     ereignisse += _termin_ereignisse(termine, ankuenfte)
 
     haken = [t for t in teilnehmer if t["haken"]]

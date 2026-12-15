@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 from mod_db import get_db, ph, is_postgres
 from mod_mail import sende_mail
-from mod_zeit import segment_zeit_zu_utc
+from mod_zeit import segment_zeit_zu_utc, segment_korrigiert
 
 AERODATABOX_API_KEY = os.getenv("AERODATABOX_API_KEY", "")
 AERODATABOX_HOST = os.getenv("AERODATABOX_HOST", "aerodatabox.p.rapidapi.com")
@@ -609,6 +609,7 @@ def ueberwachte_segmente_laden(debug: bool = False):
             segs = []
         beleg_diag["segmente_roh"] = len(segs)
         for idx, s in enumerate(segs):
+            s = segment_korrigiert(s)       # Offsets aus den Flughafen-Koordinaten (echte Zeitzone, Sommer-/Winterzeit)
             d_ab = _to_d_ddmmyyyy(s.get("abreise_datum"))
             zeit_ab = s.get("abreise_zeit") or "00:00"
             if not d_ab:
