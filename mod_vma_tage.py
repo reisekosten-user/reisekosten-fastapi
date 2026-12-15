@@ -3,7 +3,7 @@ mod_vma_tage.py – VMA-Tage Berechnung, Land-Ermittlung, Mahlzeiten-Abzug
 """
 from __future__ import annotations
 import json, re
-from datetime import date, timedelta
+from datetime import date, datetime, time as _zeit, timedelta
 
 from mod_db import get_db, ph, is_postgres, fmt_date
 from mod_vma import VMA_SAETZE, IATA_TO_LAND, STADT_ZU_LAND, vma_fuer_land_erweitert, staedte_fuer_land
@@ -195,39 +195,81 @@ def _manueller_ortssatz(db, reise_code: str, land: str, datum_s: str) -> dict | 
     return {"voll": float(voll), "halb": float(halb), "ort": ort}
 
 
-def land_fuer_letzten_tag(reise_code: str, datum: date, db, eintaegig: bool, debug: bool = False):
+def _seg_datum(text):
+    """'2026-12-03' oder '03.12.2026' -> date, sonst None."""
+    t = str(text or "").strip()
+    try:
+        if re.match(r"^\d{4}-\d{2}-\d{2}", t):
+            return date.fromisoformat(t[:10])
+        m = re.match(r"^(\d{1,2})\.(\d{1,2})\.(\d{4})", t)
+        if m:
+            return date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+    except ValueError:
+        pass
+    return None
+
+
+def _seg_zeitpunkt(datum, zeit):
+    """Datum + 'HH:MM' als einfache (zonenlose) Zeit; fehlt die Uhrzeit, gilt 00:00. Ohne Datum: None."""
+    if datum is None:
+        return None
+    m = re.match(r"^\s*(\d{1,2}):(\d{2})", str(zeit or ""))
+    mi = int(m.group(1)) * 60 + int(m.group(2)) if m else 0
+    return datetime.combine(datum, _zeit(0, 0)) + timedelta(minutes=mi)
+
+
+def _gleicher_ort(iata_a, ort_a, iata_b, ort_b) -> bool:
+    """Gleicher Flughafen (IATA) bzw. gleicher Ortsname."""
+    if iata_a and iata_b:
+        return str(iata_a).strip().upper() == str(iata_b).strip().upper()
+    a, b = (ort_a or "").strip().lower(), (ort_b or "").strip().lower()
+    return bool(a) and a == b
+
+
+# Längster Aufenthalt am Umsteigeort, der noch als reiner Umstieg gilt (kein Tätigkeitsort)
+UMSTIEG_MAX = timedelta(hours=12)
+
+
+def land_fuer_letzten_tag(reise_code: str, datum: date, db, eintaegig: bool, debug: bool = False,
+                          info: dict | None = None):
     """
     Ermittelt das Land für den ABREISETAG nach der korrekten gesetzlichen Regel
     (§ 9 Abs. 4a EStG, BMF-Schreiben v. 5.12.2025): Hier zählt NICHT der
     Ankunftsort der Heimreise (der ist ja meist Deutschland), sondern:
 
     - Bei mehrtägigen Reisen: der letzte tatsächliche Tätigkeitsort VOR der
-      Heimreise = Abflugort der ERSTEN Etappe des Tages. Zwischenlandungen/
+      Heimreise = Abflugort der ERSTEN Etappe der Rückreise. Zwischenlandungen/
       Umstiege auf dem Rückweg zählen nicht als Tätigkeitsort.
+      Seit v3.87 gilt das auch, wenn die Rückreise schon am Vortag begann und der
+      Reisende erst am letzten Tag landet (Nachtflug, z. B. USA -> Deutschland,
+      Landung morgens, danach nur noch Heimfahrt): Es zählt weiter das Ausland
+      (hier USA), nicht Deutschland.
     - Bei eintägigen Reisen (Hin- und Rückreise am selben Tag): das zuletzt im
       Tagesverlauf besuchte AUSLÄNDISCHE Land (auch hier zählt ein reiner
       Umstieg nicht als Tätigkeitsort, wird hier vereinfachend über den
       letzten fremden Flughafen im chronologischen Verlauf angenähert).
 
-    Gibt den Ländercode zurück, oder None wenn nicht ermittelbar (dann greift
+    Gibt (Land, Städte-Satz) zurück, Land None wenn nicht ermittelbar (dann greift
     die normale Logik in land_fuer_tag als Rückfall). Mit debug=True wird
-    stattdessen (land, diagnose_dict) zurückgegeben.
+    stattdessen (land, override, diagnose_dict) zurückgegeben.
+    info (optional): wird mit {"ueber_nacht": True/False} gefüllt.
     """
     cur = db.cursor()
     P = ph()
     datum_s = datum.isoformat()
     datum_de = datum.strftime("%d.%m.%Y")
+    vortag_s = (datum - timedelta(days=1)).isoformat()
     diag = {"gesuchtes_datum": f"{datum_s} / {datum_de}", "belege_gefunden": 0,
             "segmente_gesamt": 0, "segmente_heute": [], "ergebnis": None, "hinweis": ""}
 
     cur.execute(f"""SELECT id, ki_json FROM belege
         WHERE reise_code={P} AND transportart='Flug'
-        AND (event_datum_von={P} OR event_datum_bis={P})""",
-        (reise_code, datum_s, datum_s))
+        AND (event_datum_von={P} OR event_datum_bis={P} OR event_datum_von={P} OR event_datum_bis={P})""",
+        (reise_code, datum_s, datum_s, vortag_s, vortag_s))
 
     belege_rows = cur.fetchall()
     diag["belege_gefunden"] = len(belege_rows)
-    segmente_heute = []
+    alle = []                                  # alle Segmente der gefundenen Belege
     for row in belege_rows:
         bid = row[0] if isinstance(row, tuple) else row["id"]
         ki_str = row[1] if isinstance(row, tuple) else row["ki_json"]
@@ -236,31 +278,45 @@ def land_fuer_letzten_tag(reise_code: str, datum: date, db, eintaegig: bool, deb
             segs = json.loads(ki_str).get("segmente") or []
             diag["segmente_gesamt"] += len(segs)
             for s in segs:
-                ab_dat = s.get("abreise_datum", "") or ""
-                treffer = (ab_dat == datum_s or ab_dat == datum_de)
-                if debug:
-                    diag["segmente_heute"].append({
-                        "beleg_id": bid, "abreise_datum_im_segment": ab_dat,
-                        "von_iata": s.get("von_iata"), "von_ort": s.get("von_ort"),
-                        "abreise_zeit": s.get("abreise_zeit"), "treffer": treffer,
-                    })
-                if treffer:
-                    segmente_heute.append(s)
+                ab_d = _seg_datum(s.get("abreise_datum"))
+                an_d = _seg_datum(s.get("ankunft_datum")) or ab_d
+                alle.append({"s": s, "bid": bid, "ab_d": ab_d, "an_d": an_d,
+                             "ab": _seg_zeitpunkt(ab_d, s.get("abreise_zeit")),
+                             "an": _seg_zeitpunkt(an_d, s.get("ankunft_zeit")), "treffer": False})
         except Exception as e:
             if debug: diag["hinweis"] += f" JSON-Fehler bei Beleg {bid}: {e}."
     cur.close()
 
-    if not segmente_heute:
+    # Abflug am gesuchten Tag (wie bisher) – bei mehrtägigen Reisen zusätzlich: am Vortag gestartet, heute gelandet
+    heute = [x for x in alle if x["ab_d"] == datum]
+    ueber_nacht = [x for x in alle if x["ab_d"] is not None and x["ab_d"] < datum and x["an_d"] == datum]
+    for x in heute:
+        x["treffer"] = True
+    if not eintaegig:
+        for x in ueber_nacht:
+            x["treffer"] = True
+    if debug:
+        for x in alle:
+            s = x["s"]
+            diag["segmente_heute"].append({
+                "beleg_id": x["bid"], "abreise_datum_im_segment": s.get("abreise_datum", "") or "",
+                "von_iata": s.get("von_iata"), "von_ort": s.get("von_ort"),
+                "abreise_zeit": s.get("abreise_zeit"), "treffer": x["treffer"],
+            })
+
+    kandidaten = [x for x in alle if x["treffer"]]
+    if not kandidaten:
         diag["hinweis"] += " Keine Segmente mit passendem abreise_datum gefunden -> Rückfall auf normale Logik."
         return (None, None, diag) if debug else (None, None)
 
-    segmente_heute.sort(key=lambda s: s.get("abreise_zeit") or "")
+    kandidaten.sort(key=lambda x: (x["ab"] or datetime.min, x["s"].get("abreise_zeit") or ""))
 
     if eintaegig:
         # Letztes im Tagesverlauf besuchtes ausländisches Land
         land = None
         ort_gefunden = None
-        for s in segmente_heute:
+        for x in kandidaten:
+            s = x["s"]
             for ort_key, iata_key in (("von_ort","von_iata"), ("nach_ort","nach_iata")):
                 iata = s.get(iata_key)
                 if iata and iata in IATA_TO_LAND and IATA_TO_LAND[iata] != "DE":
@@ -273,10 +329,26 @@ def land_fuer_letzten_tag(reise_code: str, datum: date, db, eintaegig: bool, deb
                         ort_gefunden = s.get(ort_key)
         diag["ergebnis"] = land
         override = _staedte_override(db, land, ort_gefunden) if land else None
+        if info is not None: info["ueber_nacht"] = False
         return (land, override, diag) if debug else (land, override)
     else:
-        # Abflugort der ersten Etappe des Tages = letzter Tätigkeitsort
-        erste_etappe = segmente_heute[0]
+        # Abflugort der ersten Etappe der Rückreise = letzter Tätigkeitsort.
+        # Umstiege (höchstens UMSTIEG_MAX Aufenthalt am selben Flughafen) gehören noch zur Rückreise:
+        # von der ersten Etappe des Tages rückwärts bis zum eigentlichen Start der Heimreise.
+        start = kandidaten[0]
+        for _ in range(6):
+            vor = [p for p in alle if p is not start and p["an"] is not None and start["ab"] is not None
+                   and _gleicher_ort(p["s"].get("nach_iata"), p["s"].get("nach_ort"),
+                                     start["s"].get("von_iata"), start["s"].get("von_ort"))
+                   and timedelta(0) <= start["ab"] - p["an"] <= UMSTIEG_MAX]
+            if not vor:
+                break
+            start = max(vor, key=lambda p: p["an"])
+        nacht = bool(start["ab_d"] and start["ab_d"] < datum)
+        if info is not None: info["ueber_nacht"] = nacht
+        if nacht:
+            diag["hinweis"] += " Rückreise begann am Vortag (Nachtflug): maßgebend ist der Abflugort der ersten Etappe."
+        erste_etappe = start["s"]
         iata = erste_etappe.get("von_iata")
         land = None
         von_ort_roh = erste_etappe.get("von_ort")
@@ -315,7 +387,8 @@ def land_fuer_tag(reise_code: str, datum: date, db,
     datum_s = datum.isoformat()
 
     if ist_letzter_tag:
-        sonderfall_land, sonderfall_override = land_fuer_letzten_tag(reise_code, datum, db, eintaegig)
+        _nachtinfo = {}
+        sonderfall_land, sonderfall_override = land_fuer_letzten_tag(reise_code, datum, db, eintaegig, info=_nachtinfo)
         if sonderfall_land:
             # ALLGEMEINGÜLTIGE Ergänzung: Findet die Flugsegment-basierte Regel
             # zwar das richtige LAND, aber KEINEN Städte-Satz (z.B. weil der
@@ -347,7 +420,8 @@ def land_fuer_tag(reise_code: str, datum: date, db,
                 lname = f'{VMA_SAETZE.get(sonderfall_land, {}).get("name", sonderfall_land)} – {sonderfall_override["ort"]}'
             else:
                 lname = VMA_SAETZE.get(sonderfall_land, {}).get("name", sonderfall_land)
-            return sonderfall_land, lname, "Letzter Tätigkeitsort (Abreise)", sonderfall_override
+            _q = "Letzter Tätigkeitsort (Rückreise über Nacht)" if _nachtinfo.get("ueber_nacht") else "Letzter Tätigkeitsort (Abreise)"
+            return sonderfall_land, lname, _q, sonderfall_override
 
     cur = db.cursor()
 

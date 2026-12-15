@@ -278,7 +278,8 @@ def tage_laden(reise_code: str, kuerzel: str) -> list:
     cur.execute(f"""SELECT id, datum, land_code, land_name, vma_satz_voll, vma_satz_halb,
                     ist_halber_satz, fruehstueck, mittagessen, abendessen, vma_netto,
                     reise_beginn, reise_ende, arbeit_beginn, arbeit_ende, notiz,
-                    reise_beginn_zone, reise_ende_zone, arbeit_beginn_zone, arbeit_ende_zone
+                    reise_beginn_zone, reise_ende_zone, arbeit_beginn_zone, arbeit_ende_zone,
+                    reise_pause_min, arbeit_pause_min
                     FROM reisetage_person WHERE reise_code={P} AND kuerzel={P}
                     AND datum >= (SELECT abreise FROM reisen WHERE code={P})
                     AND datum <= (SELECT rueckkehr FROM reisen WHERE code={P}) ORDER BY datum""",
@@ -291,9 +292,11 @@ def tage_laden(reise_code: str, kuerzel: str) -> list:
 def tag_speichern(tag_id: int, frueh: bool, mittag: bool, abend: bool,
                    reise_beginn: str, reise_ende: str,
                    arbeit_beginn: str, arbeit_ende: str, notiz: str,
-                   zonen: dict | None = None) -> None:
+                   zonen: dict | None = None, pausen: tuple | None = None) -> None:
     """zonen (optional): {"reise_beginn": code|None, "reise_ende": ..., "arbeit_beginn": ..., "arbeit_ende": ...}
-    Zeitzone je Uhrzeit (None = Ortszeit). Ohne Angabe bleiben die gespeicherten Zonen unverändert."""
+    Zeitzone je Uhrzeit (None = Ortszeit). Ohne Angabe bleiben die gespeicherten Zonen unverändert.
+    pausen (optional): (Pause Reisezeit, Pause Arbeitszeit) in Minuten, None = keine Pause eingetragen.
+    Ohne Angabe bleiben die gespeicherten Pausen unverändert."""
     P = ph()
     db = get_db(); cur = db.cursor()
     cur.execute(f"""SELECT vma_satz_voll, vma_satz_halb, ist_halber_satz, reise_code, datum, land_code
@@ -337,13 +340,17 @@ def tag_speichern(tag_id: int, frueh: bool, mittag: bool, abend: bool,
         zonen_sql = ", reise_beginn_zone={0}, reise_ende_zone={0}, arbeit_beginn_zone={0}, arbeit_ende_zone={0}".format(P)
         zonen_val = tuple(zz.zone_normalisieren(zonen.get(f), land_code) for f in
                           ("reise_beginn", "reise_ende", "arbeit_beginn", "arbeit_ende"))
+    pausen_sql, pausen_val = "", ()
+    if pausen is not None:
+        pausen_sql = ", reise_pause_min={0}, arbeit_pause_min={0}".format(P)
+        pausen_val = (pausen[0], pausen[1])
     cur.execute(f"""UPDATE reisetage_person SET
         fruehstueck={P}, mittagessen={P}, abendessen={P}, vma_netto={P},
         reise_beginn={P}, reise_ende={P}, arbeit_beginn={P}, arbeit_ende={P}, notiz={P},
-        bearbeitet={P}{zonen_sql}
+        bearbeitet={P}{zonen_sql}{pausen_sql}
         WHERE id={P}""",
         (frueh, mittag, abend, netto, reise_beginn or None, reise_ende or None,
-         arbeit_beginn or None, arbeit_ende or None, notiz or None, True) + zonen_val + (tag_id,))
+         arbeit_beginn or None, arbeit_ende or None, notiz or None, True) + zonen_val + pausen_val + (tag_id,))
 
     # WICHTIG: Portal-Eingaben (reisetage_person) sind bisher NIE in die
     # eigentliche, für Reise-Ansicht/Abschluss/PDF maßgebliche vma_tage-
@@ -393,6 +400,17 @@ def zeit_normalisieren(text):
     return "%02d:%s" % (int(m.group(1)), m.group(2)), True
 
 
+def pause_normalisieren(text):
+    """Gibt (Minuten oder None, gueltig) zurück. Leer -> (None, True); "30" -> (30, True);
+    keine ganze Zahl von 0 bis 600 -> (None, False)."""
+    t = (str(text) if text is not None else "").strip()
+    if not t:
+        return None, True
+    if not re.fullmatch(r"\d{1,3}", t) or int(t) > 600:
+        return None, False
+    return int(t), True
+
+
 def _w(r, name, idx):
     return r[name] if hasattr(r, "keys") else r[idx]
 
@@ -422,23 +440,35 @@ def portal_aenderungen_speichern(info: dict, form) -> dict:
         if not lesbar:
             erg["fehler"].append("t" + code)
             continue
+        # Pausen (Minuten): fehlt das Feld im Formular (alte Seite), bleibt der gespeicherte Wert
+        alt_pr, alt_pa = _w(r, "reise_pause_min", 20), _w(r, "arbeit_pause_min", 21)
+        alt_pr = int(alt_pr) if alt_pr not in (None, "") else None
+        alt_pa = int(alt_pa) if alt_pa not in (None, "") else None
+        neu_pr, neu_pa = alt_pr, alt_pa
+        if ("pause_reise_%s" % tid) in form or ("pause_arbeit_%s" % tid) in form:
+            neu_pr, ok_r = pause_normalisieren(form.get("pause_reise_%s" % tid))
+            neu_pa, ok_a = pause_normalisieren(form.get("pause_arbeit_%s" % tid))
+            if not (ok_r and ok_a):
+                erg["fehler"].append("p" + code)
+                continue
         lc = _w(r, "land_code", 2)
         neu_zonen = [zz.zone_normalisieren(form.get("zone_%s_%s" % (feld, tid)), lc) for feld, _l in _ZEIT_FELDER]
         alt_zonen = [zz.zone_normalisieren(_w(r, feld + "_zone", i), lc)
                      for (feld, _l), i in zip(_ZEIT_FELDER, (16, 17, 18, 19))]
         neu = (bool(form.get("fruehstueck_%s" % tid)), bool(form.get("mittagessen_%s" % tid)),
                bool(form.get("abendessen_%s" % tid)), *neu_zeiten, *neu_zonen,
-               (form.get("notiz_%s" % tid) or "").strip())
+               (form.get("notiz_%s" % tid) or "").strip(), neu_pr, neu_pa)
         alt = (bool(_w(r, "fruehstueck", 7)), bool(_w(r, "mittagessen", 8)), bool(_w(r, "abendessen", 9)),
                *[zeit_normalisieren(_w(r, f, i))[0] for f, i in
                  (("reise_beginn", 11), ("reise_ende", 12), ("arbeit_beginn", 13), ("arbeit_ende", 14))],
                *alt_zonen,
-               (_w(r, "notiz", 15) or "").strip())
+               (_w(r, "notiz", 15) or "").strip(), alt_pr, alt_pa)
         if alt == neu:
             continue
         try:
             tag_speichern(tid, *neu[:3], *neu[3:7], neu[11],
-                          zonen=dict(zip(("reise_beginn", "reise_ende", "arbeit_beginn", "arbeit_ende"), neu[7:11])))
+                          zonen=dict(zip(("reise_beginn", "reise_ende", "arbeit_beginn", "arbeit_ende"), neu[7:11])),
+                          pausen=(neu[12], neu[13]))
             erg["tage"] += 1
         except Exception as e:
             print(f"[Portal] Tag {tid} nicht gespeichert: {e}")
@@ -537,6 +567,10 @@ def portal_mail_senden(reise_code: str, kuerzel: str, klarname: str, email: str,
                         reise_titel: str, abreise, rueckkehr, basis: str = "") -> dict:
     if not email:
         return {"fehler": "Keine E-Mail-Adresse hinterlegt"}
+    from mod_einwilligung import sperre
+    grund = sperre(kuerzel, email)          # nur wirksam, wenn „Pflicht“ auf der Seite Einwilligung an ist
+    if grund:
+        return {"fehler": grund}
     token = zugang_holen_oder_erstellen(reise_code, kuerzel)
     schon_gesendet = bool((zugaenge_der_reise(reise_code).get(kuerzel) or {}).get("email_gesendet_am"))
     link = portal_link(token, basis)

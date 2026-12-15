@@ -22,7 +22,7 @@ import re
 from html import escape as _esc
 
 # Für diese App-Version wurde das Handbuch zuletzt inhaltlich geprüft.
-DOKU_GEPRUEFT_FUER = "3.86"
+DOKU_GEPRUEFT_FUER = "3.88"
 
 TEILE = {
     "A": "Teil A – Anleitung für Reisende",
@@ -201,6 +201,15 @@ SEITEN = [
     ("/einstellungen/kreditkarten/ausland/csv", "Dieselbe Liste als CSV (Excel)", "b-kk"),
     ("/einstellungen/zuschlaege", "Zuschläge einstellen: Sätze, Nacht, Feiertage, Probe", "b-zuschlag"),
     ("/einstellungen/zusatzbeleg", "Zusatzbelege Verpflegung: Reisen, Testbetrieb/Echtbetrieb, Test-Adresse, Firmenname", "b-zusatzbeleg"),
+    ("/tablet", "Tablet-Startseite: Beleg scannen, Einwilligungen, Quittungen und Abrechnungen unterschreiben lassen", "b-unterschriften"),
+    ("/einwilligung", "Einwilligung in die digitale Zusendung (DSGVO): Übersicht, Schalter Pflicht", "b-unterschriften"),
+    ("/einwilligung/{kuerzel}", "Einwilligung eines Mitarbeiters am Tablet unterschreiben lassen (oder Papier-Original vermerken)", "b-unterschriften"),
+    ("/einwilligung/{kuerzel}/pdf", "Einwilligung eines Mitarbeiters als PDF", "b-unterschriften"),
+    ("/reise/{code}/auszahlung/{kuerzel}", "Barauszahlung eintragen und vom Reisenden am Tablet quittieren lassen", "b-unterschriften"),
+    ("/reise/{code}/auszahlung/{kuerzel}/pdf", "Quittung der Barauszahlung als PDF", "b-unterschriften"),
+    ("/reise/{code}/gegenzeichnung/{kuerzel}/pdf", "Gegenzeichnung des Projektleiters als PDF (Organisator)", "b-unterschriften"),
+    ("/gegenzeichnung/{token}", "Ohne Anmeldung: persönlicher Link für den Projektleiter zum Gegenzeichnen oder Zurückweisen", "b-unterschriften"),
+    ("/gegenzeichnung/{token}/pdf", "Ohne Anmeldung: PDF der Gegenzeichnung (nur nach erfolgter Gegenzeichnung)", "b-unterschriften"),
     ("/einstellungen/erklaerung", "Erklärung und Freigabe: Reisen, Stichtag, Testbetrieb/Echtbetrieb, Vier-Augen-Prinzip, Mail-Code", "b-erklaerung"),
     ("/einstellungen/reise-pdfs", "Reise-PDFs: Dokumente hochladen, die in jede Reisemappe kommen (z. B. Krankenversicherung)", "b-reisemappe"),
     ("/einstellungen/reise-pdfs/{pid}/ansehen", "Ein hochgeladenes Reise-PDF ansehen", "b-reisemappe"),
@@ -288,6 +297,9 @@ KAPITEL = [
              "Mahlzeiten, die du selbst bezahlt hast, bleiben ohne Haken."],
             ["Reisebeginn / Reiseende", "Uhrzeit, wann du tatsächlich losgefahren bzw. angekommen bist. Hinter der Uhrzeit steht die **Zeitzone** (Standard: Ortszeit)."],
             ["Arbeitsbeginn / Arbeitsende", "Uhrzeit, wann die Arbeit am Reiseziel begann und endete."],
+            ["⏸ Pause Reisezeit / Pause Arbeitszeit",
+             "Nur ausfüllen, wenn du **länger** Pause gemacht hast als gesetzlich vorgeschrieben (in Minuten). "
+             "Die gesetzliche Mindestpause (über 6 Stunden Arbeit 30 Minuten, über 9 Stunden 45 Minuten) zieht die App automatisch ab."],
             ["Notiz", "Freie Bemerkung, z. B. „Flug 2 Stunden verspätet“."],
         ], [34, 66]),
         ("h3", "Zeitzone der Uhrzeiten"),
@@ -863,7 +875,11 @@ KAPITEL = [
             "**Automatisch aktuell:** Die Tage werden schon beim **Anlegen der Reise** erzeugt (Termine lassen sich sofort eintragen) und danach bei jeder Änderung neu berechnet: geänderte Reisedaten, Länder, neue, geänderte oder gelöschte Hotel- und Flugbelege, einer Reise zugeordnete Belege. Wird der Zeitraum verkürzt, entfallen überzählige Tage; manuell geänderte Tage bleiben.",
             "**🔔 Satz geändert:** Ändert sich Land oder Satz eines Tages gegenüber vorher (z. B. nach einem Hotelbeleg im Ausland), steht am Tag „vorher … → jetzt …“. Mit **OK** ist der Hinweis erledigt.",
             "**Land nicht erkannt:** Gibt es für einen Tag weder Flug noch Hotel noch Land-Eintrag, gilt der Deutschland-Satz. Der Tag zeigt dann den Hinweis „Land nicht erkannt“. Bei einer Auslandsreise den Hotel- oder Flugbeleg hochladen oder **🌍 + Land** eintragen; die Tage werden dann automatisch neu berechnet.",
-            "**Rückreisetag:** Hier zählt der letzte Tätigkeitsort vor der Heimreise (Abflugort der ersten Etappe des Tages), nicht der Ankunftsort. "
+            "**Rückreisetag:** Hier zählt der letzte Tätigkeitsort vor der Heimreise (Abflugort der ersten Etappe der Rückreise), nicht der Ankunftsort. "
+            "Das gilt auch nach einem **Nachtflug**: Landet der Reisende erst am letzten Reisetag (z. B. von den USA morgens in Deutschland) und fährt dann nur noch heim, gilt der Satz des Auslands (USA), nicht der von Deutschland "
+            "(§ 9 Abs. 4a EStG, BMF-Schreiben zu Auslandsreisen: Bei der Abreise vom Ausland in das Inland ist der Pauschbetrag des letzten Tätigkeitsortes maßgebend). "
+            "Umstiege auf der Rückreise (bis 12 Stunden am selben Flughafen) zählen nicht als Tätigkeitsort. Am Tag zuvor (Abflugtag) gilt weiter der Satz des Landes, in dem der Reisende vor 24 Uhr zuletzt war. "
+            "Passt das im Einzelfall nicht, ändern Sie am Tag Land oder Satz von Hand; die Steuerberatung hat das letzte Wort. "
             "Bei eintägigen Reisen das zuletzt besuchte ausländische Land. Wie die App entschieden hat, zeigt die Diagnose-Seite `/reise/<Code>/vma-debug` (ohne Knopf, nur noch per Adresse erreichbar).",
             "**Städte mit eigenem Sondersatz** (z. B. Los Angeles, New York, Neu Delhi, Mumbai) werden berücksichtigt. Die Stadt kommt aus Flug-Ziel, Hotel-Adresse oder Hotel-Ort; englische und andere Schreibweisen gelten (New Delhi = Neu Delhi, Kolkata = Kalkutta). Der Tag zeigt dann z. B. „Indien – Neu Delhi“. Voraussetzung: Die Stadt steht unter **VMA-Sätze** in der Liste (sonst dort **Import** klicken).",
             "**Stadt wird nicht erkannt:** Auf der Reise-Seite **🌍 + Land** wählen, Land und **Ort** (z. B. Indien, Neu Delhi) mit Von/Bis eintragen. Der Satz der Stadt gilt dann an den Tagen mit diesem Land. Alternativ am Tag Land oder Satz manuell ändern.",
@@ -1036,6 +1052,37 @@ KAPITEL = [
         ("p", "**Scharf schalten:** setzt alle Reisen (*), Echtbetrieb und den Stichtag auf heute."),
         ("hinweis", "Der Wortlaut der vier Aussagen sollte einmal vom Steuerberater oder Arbeitsrecht gegengelesen werden. Er steht im Programm (mod_erklaerung.py, Konstante HAKEN) und wird mit jeder Unterschrift im Wortlaut gespeichert."),
     ]},
+    {"id": "b-unterschriften", "teil": "B", "titel": "Einwilligung, Barauszahlung, Projektleiter und Tablet", "bloecke": [
+        ("p", "Vier Unterschriften-Abläufe, die das **Tablet** (nur zum Scannen und Unterschreiben) und persönliche Links nutzen. Alle sind einfache elektronische Signaturen (eIDAS Art. 3 Nr. 10) mit Zeit, Name, IP-Adresse, Gerät, Wortlaut, Unterschrift und Prüfsumme (SHA-256)."),
+        ("h3", "Tablet-Startseite"),
+        ("p", "Einstellungen › **Tablet** (oder Karte auf der Reise-Seite). Große Knöpfe: **Beleg scannen** (öffnet die Belegseite), **Einwilligungen**, **Quittungen** und **Abrechnungen** mit der Zahl der offenen Fälle. "
+              "Das Tablet ist mit deinem Organisator-Login angemeldet; der Reisende unterschreibt auf deinem Gerät und sieht nur die jeweilige Seite."),
+        ("h3", "1. Einwilligung in die digitale Zusendung (DSGVO)"),
+        ("ul", [
+            "Wer einen persönlichen Link per E-Mail bekommt (auch an eine **private Adresse**), unterschreibt vorher am Tablet: **Einwilligung** > Mitarbeiter > **Unterschreiben lassen**. Der Mitarbeiter liest den Text, setzt drei Haken, gibt seinen Namen ein und unterschreibt mit dem Finger. Liegt ein **unterschriebenes Papier** vor, kannst du das mit „Papier-Original liegt im Büro“ vermerken.",
+            "Der Text sagt ehrlich: Der Link ist persönlich und nicht erratbar, die Seite läuft verschlüsselt (HTTPS), die **E-Mail selbst ist nicht Ende-zu-Ende verschlüsselt**. Er nennt Daten, Empfänger, Speicherdauer, **Freiwilligkeit und Widerruf**.",
+            "Gespeichert werden **die Adressen, für die die Einwilligung gilt**. Ändert sich eine Adresse, steht dort „Adresse geändert – neu einholen“. **Widerruf** geht jederzeit mit einem Klick (mit optionalem Grund); danach gehen keine Links mehr an diese Adressen.",
+            "**Schalter „Pflicht“** (Standard: aus). Aus: Es ist nur ein Hinweis, nichts wird blockiert. An: Portal-Link, Zusatzbeleg-Mail und Abrechnungs-Aufforderung gehen im Echtbetrieb **nur an Adressen mit gültiger Einwilligung**; sonst steht der Grund als Fehler da. Im Testbetrieb geht nichts an Mitarbeiter, deshalb gilt die Pflicht dort nicht.",
+        ]),
+        ("hinweis", "Für die **Firmen-Adresse** ist rechtlich in der Regel keine Einwilligung nötig (Durchführung des Beschäftigungsverhältnisses, § 26 BDSG), für eine **private Adresse** ist sie die saubere Grundlage. Der Wortlaut ist ein Entwurf und sollte einmal vom Datenschutzbeauftragten gegengelesen werden (Datei mod_einwilligung.py, Konstante ABSAETZE; der unterschriebene Wortlaut wird mit jeder Einwilligung gespeichert)."),
+        ("h3", "2. Abschlussdokument des Reisenden"),
+        ("p", "Die Bestätigung der Richtigkeit gibt es schon: die **Erklärung des Reisenden** (vier Haken, Unterschrift, Mail-Code), siehe Kapitel „Erklärung des Reisenden und Freigabe“. Auf der Tablet-Seite ist sie unter **Abrechnungen** direkt aufrufbar."),
+        ("h3", "3. Quittung bei Barauszahlung"),
+        ("ol", [
+            "Reise-Seite, Karte **Unterschriften** > beim Reisenden **Barauszahlung eintragen**: Betrag in EUR (und optional Vermerk). Eintragen darf **nur ein anderer Organisator als der Empfänger**. Ist die Erklärung für die Reise Pflicht, geht das erst nach Unterschrift und Freigabe.",
+            "Tablet an den Reisenden übergeben. Er sieht den Betrag, bestätigt **Erhalt** und **Zuordnung zur Abrechnung**, gibt seinen Namen ein und unterschreibt. Eine Kopie als PDF geht per Mail an ihn.",
+            "Solange eine eingetragene Barauszahlung **nicht quittiert** ist, ist die **Übergabe an Habel gesperrt**. Die Quittung hängt als PDF an der Abrechnungs-Mail. Wird nichts eingetragen (z. B. Überweisung), ändert sich nichts.",
+            "Ein quittierter Betrag lässt sich nur mit **Storno und Begründung** ändern; das steht im Protokoll. Die App berechnet den Auszahlungsbetrag **nicht** selbst: Du trägst ihn ein.",
+        ]),
+        ("h3", "4. Gegenzeichnung durch den Projektleiter"),
+        ("ol", [
+            "Reise-Seite, Karte **Unterschriften**: **Projektleiter** mit Vor- und Nachname und E-Mail eintragen (je Reise einer). Beides leer = kein Projektleiter.",
+            "Hat der Reisende unterschrieben, steht beim Reisenden **Link an Projektleiter senden**. Der Projektleiter bekommt eine Mail mit persönlichem Link (gilt 30 Tage, nur für diese eine Abrechnung). Im Testbetrieb geht die Mail an die Test-Adresse.",
+            "Über den Link (**ohne Anmeldung**) sieht er Reisenden, Zeitraum, Summen und die Beleg-Liste und **zeichnet gegen** (zwei Haken, Name, Unterschrift) oder **weist zurück** (Grund Pflicht). Er und die Organisatoren bekommen eine Mail; der Projektleiter erhält eine PDF-Kopie.",
+            "Ändert sich die Abrechnung nach der Gegenzeichnung, oder wird ein anderer Projektleiter eingetragen, ist sie **ungültig** und muss neu angefordert werden. Mit eingetragenem Projektleiter ist die **Übergabe an Habel erst mit gültiger Gegenzeichnung** möglich; die PDF hängt an der Abrechnungs-Mail.",
+        ]),
+        ("hinweis", "Ist der Projektleiter eine **externe Person**, bekommt er Belegliste und Summen des Reisenden zu sehen. Ob dafür eine Grundlage (z. B. Vereinbarung) nötig ist, sollte der Datenschutzbeauftragte klären."),
+    ]},
     {"id": "b-zuschlag", "teil": "B", "titel": "Arbeitsstunden und Zuschläge", "bloecke": [
         ("p", "Die Reisenden tragen im Portal je Tag **Reisezeit** und **Arbeitszeit** (von–bis) ein. Daraus rechnet die App **Stunden und Zuschläge** aus. "
               "Das Ergebnis steht im **Abschluss** und im **Abschluss-PDF**: je Tag Stunden, Nachtstunden und Zuschlagsstunden, darunter die Summe je Mitarbeiter mit den Stunden je Zuschlagssatz. "
@@ -1046,6 +1093,11 @@ KAPITEL = [
             "**Nacht:** Stunden zwischen „Beginn der Nacht“ und „Beginn des Tages“ bekommen den Nachtzuschlag. Ob er zum Tageszuschlag **addiert** wird oder nur **der höchste** gilt, steht in den Einstellungen.",
             "**Über Mitternacht:** Liegt das Ende vor dem Beginn (z. B. 20:00–02:00), läuft die Zeit in den nächsten Tag. Jede Minute zählt für den Kalendertag, an dem sie liegt (nach Mitternacht also z. B. für den Sonntag).",
             "**Zuschlagsstunden = Stunden × Zuschlag.** Beispiel: 8:00 Stunden Arbeit am Werktag mit 25 % = 2,00 Zuschlagsstunden.",
+            "**Pausen:** Vor der Rechnung wird die Pause abgezogen. Die **gesetzliche Mindestpause** (§ 4 Arbeitszeitgesetz) gilt immer: über 6 Stunden 30 Minuten, über 9 Stunden 45 Minuten. "
+            "Maßgeblich ist die **Reise- und Arbeitszeit des Tages zusammen**, jeweils von Beginn bis Ende ohne Pausen gerechnet (genau 9:00 Stunden = 30 Minuten, 9:01 = 45 Minuten). "
+            "Trägt der Reisende im Portal **längere Pausen** ein, zählen diese; die gesetzliche Mindestpause wird nur ergänzt, soweit sie noch fehlt (⚖ im Abschluss, * im PDF). "
+            "Die ergänzte Pause kommt von der Arbeitszeit, reicht die nicht, von der Reisezeit. Die Pause wird **anteilig** von Nacht-, Wochenend- und Zuschlagsstunden des Blocks abgezogen, weil die Uhrzeit der Pause nicht erfasst wird. "
+            "Ist die eingetragene Pause länger als die Zeit selbst, steht ein Hinweis in der Zeile.",
             "**Feiertage** sind die gesetzlichen Feiertage des eingestellten Bundeslandes (auch bei Arbeit im Ausland). Örtliche Sonderfälle wie das Augsburger Friedensfest sind nicht enthalten.",
             "**Zeitzonen:** Uhrzeiten gelten als **Ortszeit** des Landes der Tageskarte im Portal. Gibt ein Reisender eine Zeit in einer anderen Zeitzone an (Menü hinter der Uhrzeit), "
             "rechnet die App die **echte verstrichene Zeit** (z. B. Abflug 06:00 deutsche Zeit, Landung 09:00 Ortszeit Rumänien = 2:00). Nacht, Wochentag und Feiertag werden nach der Ortszeit bestimmt. "
@@ -1057,6 +1109,8 @@ KAPITEL = [
             ["Reise Montag 20:00–23:30", "3:30 Stunden: bis 22:00 0 %, danach 25 % (Nacht) = 0,38 Zuschlagsstunden"],
             ["Arbeit Samstag 20:00–02:00", "2:00 zu 50 %, 2:00 zu 75 % (Samstag + Nacht), 2:00 zu 125 % (Sonntag + Nacht) = 5,00 Zuschlagsstunden"],
             ["Arbeit Sonntag 08:00–12:00", "4:00 Stunden zu 100 % = 4,00 Zuschlagsstunden"],
+            ["Arbeit Montag 08:00–17:00, keine Pause eingetragen", "9:00 brutto, 0:30 gesetzliche Mindestpause = 8:30 Stunden zu 25 %"],
+            ["Arbeit Montag 08:00–17:00, 60 Minuten Pause eingetragen", "9:00 brutto, 1:00 Pause = 8:00 Stunden zu 25 %"],
         ], [38, 62]),
         ("h3", "Einstellungen"),
         ("p", "**Einstellungen › ⏱ Zuschläge** (nur Organisatoren). Alle Werte sind hier änderbar; unten zeigt eine **Probe**, was die gespeicherten Werte für vier Beispiele ergeben."),

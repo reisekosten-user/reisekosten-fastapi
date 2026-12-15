@@ -462,6 +462,12 @@ def lauf(reise_code: str | None = None, sofort: bool = False) -> dict:
                     erg["fehler"].append(f"{code}/{kuerzel}: " + ("Test-Empfänger fehlt (Einstellungen › Zusatzbelege)"
                                                                   if not echt else "keine E-Mail-Adresse hinterlegt"))
                     continue
+                if echt:
+                    import mod_einwilligung as einw
+                    grund = einw.sperre(kuerzel, person["email"], db)
+                    if grund:
+                        erg["fehler"].append(f"{code}/{kuerzel}: {grund}")
+                        continue
                 basis = mod_portal.basis_url()
                 if not basis:
                     erg["fehler"].append(f"{code}/{kuerzel}: PORTAL_BASE_URL fehlt – ohne Adresse kann kein Link gebaut werden")

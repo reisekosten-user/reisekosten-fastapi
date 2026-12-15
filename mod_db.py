@@ -363,6 +363,8 @@ def get_schema() -> list[str]:
                 reise_ende_zone TEXT,
                 arbeit_beginn_zone TEXT,
                 arbeit_ende_zone TEXT,
+                reise_pause_min INTEGER,
+                arbeit_pause_min INTEGER,
                 notiz           TEXT,
                 UNIQUE(reise_code, kuerzel, datum)
             )""",
@@ -650,6 +652,8 @@ def get_schema() -> list[str]:
                 reise_ende_zone TEXT,
                 arbeit_beginn_zone TEXT,
                 arbeit_ende_zone TEXT,
+                reise_pause_min INTEGER,
+                arbeit_pause_min INTEGER,
                 notiz           TEXT,
                 UNIQUE(reise_code, kuerzel, datum)
             )""",
@@ -813,6 +817,8 @@ def get_migrations() -> list[str]:
         "ALTER TABLE reisetage_person ADD COLUMN IF NOT EXISTS reise_ende_zone TEXT",
         "ALTER TABLE reisetage_person ADD COLUMN IF NOT EXISTS arbeit_beginn_zone TEXT",
         "ALTER TABLE reisetage_person ADD COLUMN IF NOT EXISTS arbeit_ende_zone TEXT",
+        "ALTER TABLE reisetage_person ADD COLUMN IF NOT EXISTS reise_pause_min INTEGER",
+        "ALTER TABLE reisetage_person ADD COLUMN IF NOT EXISTS arbeit_pause_min INTEGER",
         "ALTER TABLE mitarbeiter ADD COLUMN IF NOT EXISTS kreditkarten_typ TEXT DEFAULT 'privat'",
         "ALTER TABLE mitarbeiter ADD COLUMN IF NOT EXISTS kreditkarten_auslandsentgelt_prozent NUMERIC(4,2) DEFAULT 1.5",
         "ALTER TABLE belege ADD COLUMN IF NOT EXISTS kreditkarte_karte TEXT",

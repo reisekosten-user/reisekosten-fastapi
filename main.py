@@ -39,6 +39,9 @@ import mod_abwicklung as abw
 import mod_vorbereitung as vorb
 import mod_zusatzbeleg as zb
 import mod_erklaerung as erkl
+import mod_einwilligung as einw
+import mod_gegenzeichnung as gegen
+import mod_unterschriften as unterschr
 import mod_pruefregeln as pr
 import mod_reisen_schliessen as rab
 import mod_aufraeumen
@@ -65,7 +68,8 @@ from mod_portal import (zugang_holen_oder_erstellen, portal_link, zugang_aus_tok
                          tage_sicherstellen, tage_laden, tag_speichern,
                          reisende_der_reise, zugaenge_der_reise, portal_mail_senden,
                          cron_portal_mails, PORTAL_TAGE_VORHER, portal_aenderungen_speichern,
-                         von_reise_uebernehmen, tatsaechliche_zeit_uebernehmen, bearbeitet_nachtragen)
+                         von_reise_uebernehmen, tatsaechliche_zeit_uebernehmen, bearbeitet_nachtragen,
+                         pause_normalisieren)
 from mod_flugalert import (konfiguration_laden, api_nutzung_laden,
                             cron_flug_alerts, offene_alerts_fuer_dashboard, openboards_test)
 from mod_geo import koordinaten_fuer_land, adresse_geokodieren
@@ -134,6 +138,14 @@ mod_doku.SESSION_QUELLE = SESSION_SECRET_HERKUNFT      # für die Prüfung der E
 # "zeit" = Datum und Uhrzeit der Auslieferung (Ortszeit), "aenderungen" = 2-3 kurze Zeilen
 # zur Vorgängerversion. APP_VERSION wird automatisch aus dem obersten Eintrag gelesen.
 VERSIONEN = [
+    {"version": "3.88", "zeit": "2026-12-14 23:50", "aenderungen": [
+        "Neu: Einwilligung in die digitale Zusendung (DSGVO), am Tablet unterschreiben (Einstellungen › Einwilligung). Gilt für die dort gespeicherten E-Mail-Adressen, auch private; Widerruf jederzeit. Schalter „Pflicht“ (Standard aus): Ist er an, gehen Portal-Link, Zusatzbeleg-Mail und Abrechnungs-Aufforderung im Echtbetrieb nur an Adressen mit gültiger Einwilligung.",
+        "Neu: Quittung bei Barauszahlung. Ein anderer Organisator trägt den Betrag ein, der Reisende quittiert am Tablet. Eine nicht quittierte Barauszahlung sperrt die Übergabe an Habel; die Quittung geht als PDF mit.",
+        "Neu: Gegenzeichnung durch den Projektleiter. Projektleiter je Reise eintragen, Link per Mail senden (30 Tage gültig, ohne Anmeldung); er zeichnet gegen oder weist mit Grund zurück. Ohne gültige Gegenzeichnung keine Übergabe an Habel (nur wenn ein Projektleiter eingetragen ist); ändert sich die Abrechnung, wird sie ungültig.",
+        "Neu: Tablet-Startseite (Einstellungen › Tablet) mit großen Knöpfen: Beleg scannen, Einwilligungen, Quittungen, Abrechnungen. Neue Karte „Unterschriften“ auf der Reise-Seite."]},
+    {"version": "3.87", "zeit": "2026-12-14 23:00", "aenderungen": [
+        "Neu: Pausen bei Reise- und Arbeitszeit. Die gesetzliche Mindestpause (über 6 Stunden 30 Minuten, über 9 Stunden 45 Minuten, Reise- und Arbeitszeit des Tages zusammen) wird immer abgezogen. Im Portal kann der Reisende längere Pausen je Tag eintragen (Pause Reisezeit, Pause Arbeitszeit). Abschluss und Abschluss-PDF zeigen die Pause; Stunden und Zuschläge sind nach Abzug der Pausen gerechnet.",
+        "VMA Rückreisetag: Landet ein Reisender nach einem Nachtflug aus dem Ausland erst am letzten Reisetag (z. B. USA nach Deutschland, morgens Landung, danach nur Heimfahrt), gilt der Satz des letzten Tätigkeitsorts im Ausland (hier USA) und nicht Deutschland. Umstiege bis 12 Stunden zählen zur Rückreise. Wie bisher lässt sich der Tag auf der Reise-Seite von Hand ändern."]},
     {"version": "3.86", "zeit": "2026-12-14 21:30", "aenderungen": [
         "Neu: Reisen lassen sich abschließen (Reise-Seite: „🔒 Reise abschließen“, oder gesammelt unter Einstellungen › Reisen abschließen). Aufgaben und Warnungen einer abgeschlossenen Reise verschwinden aus Dashboard, Offene Aufgaben und Kreditkarten-Abgleich. Es wird nichts gelöscht, und jede Reise lässt sich wieder öffnen.",
         "Der Sammel-Abschluss zeigt vorab alle Reisen bis Ende 2026 (außer den Reisen, die offen bleiben sollen, z. B. 26-030 und 26-041). Reisen mit Beginn oder Ende in 2027 bleiben immer unberührt."]},
@@ -1024,6 +1036,8 @@ async def startup():
     spalte_sichern("vma_tage", "satz_hinweis", "TEXT")
     for _zf in ("reise_beginn_zone", "reise_ende_zone", "arbeit_beginn_zone", "arbeit_ende_zone"):
         spalte_sichern("reisetage_person", _zf, "TEXT")
+    spalte_sichern("reisetage_person", "reise_pause_min", "INTEGER")
+    spalte_sichern("reisetage_person", "arbeit_pause_min", "INTEGER")
     zs.tabelle_sichern()
     vma_import_tabelle_sichern()
     try:
@@ -1050,6 +1064,8 @@ async def startup():
     vorb.tabelle_sichern()
     zb.tabelle_sichern()
     erkl.tabelle_sichern()
+    einw.tabelle_sichern()
+    gegen.tabellen_sichern()
     try:
         n_mwst = mod_beleg.mwst_flug_bahn_reparieren()
         if n_mwst:
@@ -2824,11 +2840,20 @@ def habel_paket_pruefen(rcode: str) -> dict:
             _db_a.close()
     except Exception:
         abrechnung_da = False
+    try:   # v3.88: Gegenzeichnung des Projektleiters und Quittungen der Barauszahlung gehen als eigene PDF mit
+        _db_g = get_db()
+        try:
+            unterschriften = gegen.anhang_liste(_db_g, rcode)
+        finally:
+            _db_g.close()
+    except Exception as ex:
+        print(f"[Habel] Unterschriften-PDF nicht ermittelt: {ex}")
+        unterschriften = []
     alle_belege_raus = all(b["gesendet_am"] for b in belege)
     return {"reise": reise, "mitarbeiter": namen, "belege": belege, "offen": offen, "ohne_original": ohne_original,
             "luecken": luecken_h, "bereits": bool(belege) and alle_belege_raus,
             "abrechnung_gesendet": abrechnung_da, "fertig": alle_belege_raus and abrechnung_da,
-            "erklaerungen": erklaerungen}
+            "erklaerungen": erklaerungen, "unterschriften": unterschriften}
 
 
 def habel_hindernisse(info: dict) -> list:
@@ -2852,6 +2877,9 @@ def habel_hindernisse(info: dict) -> list:
     erklaerung = erkl.offene_fuer_reise(((info.get("reise") or {}).get("code")) or "")
     if erklaerung:
         h.append(erkl.sperrtext(erklaerung))
+    fehlende = gegen.sperrtext(gegen.offene_fuer_reise(((info.get("reise") or {}).get("code")) or ""))
+    if fehlende:
+        h.append(fehlende)
     return h
 
 
@@ -3120,12 +3148,14 @@ def habel_abrechnung_mail(info: dict) -> tuple:
     reise = info["reise"]; rcode = reise["code"]
     erk = info.get("erklaerungen") or []
     erk_zeilen = "".join(" - %s  (Erklärung des Reisenden %s und Freigabe)\n" % (x["name"], x["klarname"]) for x in erk)
+    unt = info.get("unterschriften") or []
+    erk_zeilen += "".join(" - %s  (%s)\n" % (x["name"], x["label"]) for x in unt)
     betreff = _betreff_text(rcode, "Habel – Reisekostenabrechnung", reise["titel"])
     text = ("Reisekostenabrechnung %s – %s\nZeitraum: %s – %s\nReisende: %s\n\n"
             "Anhänge (%d PDF-Dateien):\n - Reisekostenabrechnung_%s.pdf  (Abrechnung)\n%s\n"
             "Die Belege dieser Reise gehen einzeln in eigenen E-Mails (Betreff beginnt mit „%s Habel“).\n%s"
             % (rcode, reise["titel"], fmt_date(reise["abreise"]), fmt_date(reise["rueckkehr"]),
-               ", ".join(info["mitarbeiter"]) or "–", 1 + len(erk), rcode, erk_zeilen, rcode,
+               ", ".join(info["mitarbeiter"]) or "–", 1 + len(erk) + len(unt), rcode, erk_zeilen, rcode,
                "Die Erklärung des Reisenden (digital unterschrieben) und die Freigabe liegen vor.\n" if erk else ""))
     return betreff, text
 
@@ -3161,6 +3191,15 @@ def habel_mails_bauen(info: dict, erneut: bool = False, grenze_pruefen: bool = T
                 raise ValueError(f"Die Erklärung des Reisenden konnte nicht erzeugt werden: {ex}")
             finally:
                 _db_e.close()
+        if info.get("unterschriften"):
+            _db_u3 = get_db()
+            try:
+                for u_ in info["unterschriften"]:
+                    anhaenge.append((gegen.pdf_fuer_anhang(_db_u3, rcode, u_["art"], u_["kuerzel"]), u_["name"]))
+            except Exception as ex:
+                raise ValueError(f"Gegenzeichnung bzw. Quittung konnte nicht erzeugt werden: {ex}")
+            finally:
+                _db_u3.close()
         betreff, text = habel_abrechnung_mail(info)
         mails.append({"art": "abrechnung", "rcode": rcode, "betreff": betreff, "text": text,
                       "anhaenge": anhaenge, "beleg_id": None})
@@ -3310,9 +3349,12 @@ def _habel_vorschau_seite(info: dict, erneut: bool = False) -> str:
                 seiten = "?"
             if m["art"] == "abrechnung" and i == 0:
                 link, was = f"/reise/{e(rcode)}/habel/datei/abrechnung", "Reisekostenabrechnung"
-            elif m["art"] == "abrechnung":
+            elif m["art"] == "abrechnung" and i - 1 < n_erk:
                 x_ = info["erklaerungen"][i - 1]
                 link, was = f"/reise/{e(rcode)}/habel/datei/erkl-{e(x_['kuerzel'])}", f"Erklärung und Freigabe · {e(x_['klarname'])}"
+            elif m["art"] == "abrechnung":
+                u_ = info["unterschriften"][i - 1 - n_erk]
+                link, was = f"/reise/{e(rcode)}/habel/datei/{e(u_['art'])}-{e(u_['kuerzel'])}", e(u_["label"])
             else:
                 b_ = next(x for x in info["belege"] if x["id"] == m["beleg_id"])
                 link = f"/reise/{e(rcode)}/habel/datei/{b_['id']}"
@@ -3393,6 +3435,15 @@ def reise_habel_datei(code: str, datei: str, request: Request):
                 daten, name = erkl.pdf_bauen(_db_e, rcode, x_["kuerzel"]), x_["name"]
             finally:
                 _db_e.close()
+        elif datei.startswith(("gegen-", "quitt-")):
+            u_ = next((x for x in info.get("unterschriften", []) if datei == x["art"] + "-" + x["kuerzel"]), None)
+            if not u_:
+                return HTMLResponse(shell("Nicht gefunden", '<div class="alert alert-err">Dazu liegt keine gültige Unterschrift vor.</div>'), status_code=404)
+            _db_u4 = get_db()
+            try:
+                daten, name = gegen.pdf_fuer_anhang(_db_u4, rcode, u_["art"], u_["kuerzel"]), u_["name"]
+            finally:
+                _db_u4.close()
         else:
             b = next((x for x in info["belege"] if str(x["id"]) == datei), None)
             if not b:
@@ -5466,7 +5517,8 @@ def reise_abschluss(code: str):
 
         # Reise-/Arbeitszeiten je Person und Tag (vom Reisenden im Portal erfasst)
         cur.execute(f"""SELECT kuerzel, datum, reise_beginn, reise_ende, arbeit_beginn, arbeit_ende,
-            reise_beginn_zone, reise_ende_zone, arbeit_beginn_zone, arbeit_ende_zone, land_code
+            reise_beginn_zone, reise_ende_zone, arbeit_beginn_zone, arbeit_ende_zone, land_code,
+            reise_pause_min, arbeit_pause_min
             FROM reisetage_person WHERE reise_code={P} ORDER BY kuerzel, datum""", (rcode,))
         zeiten_rows = cur.fetchall()
 
@@ -5849,8 +5901,12 @@ def reise_abschluss(code: str):
                     art_html = (f' <span style="font-size:10px;background:#fef3c7;color:#92400e;padding:1px 6px;'
                                 f'border-radius:10px">{art_z}</span>') if art_z else ""
                     hinweis_z = "; ".join(tz["hinweise"])
+                    pz_ges = tz["pause"]["gesamt"]
+                    pz_txt = (zs.stunden_text(pz_ges) + (' <span title="gesetzliche Mindestpause ergänzt (§ 4 ArbZG)">⚖</span>'
+                                                         if tz["pause"]["ergaenzt"] else "")) if pz_ges else "–"
                     extra_z = (f'<td style="text-align:right;font-family:monospace">{zs.stunden_text(tz["reise"]["min"]) if tz["reise"]["min"] else "–"}</td>'
                                f'<td style="text-align:right;font-family:monospace">{zs.stunden_text(tz["arbeit"]["min"]) if tz["arbeit"]["min"] else "–"}</td>'
+                               f'<td style="text-align:right;font-family:monospace">{pz_txt}</td>'
                                f'<td style="text-align:right;font-family:monospace">{zs.stunden_text(nacht_z) if nacht_z else "–"}</td>'
                                f'<td style="text-align:right;font-family:monospace;font-weight:600">{zs.zuschlag_stunden_text(zus_z) if zus_z else "–"}</td>'
                                f'<td style="font-size:11px;color:#c2410c">{hinweis_z}</td>')
@@ -5863,6 +5919,7 @@ def reise_abschluss(code: str):
                     <td style="text-align:right;font-family:monospace">{ab_z} – {ae_z}</td>{extra_z}
                 </tr>"""
             kopf_extra = ('<th style="text-align:right">Reise</th><th style="text-align:right">Arbeit</th>'
+                          '<th style="text-align:right" title="Pause: eingetragen oder gesetzliche Mindestpause (⚖)">Pause</th>'
                           '<th style="text-align:right">Nacht</th><th style="text-align:right" title="Zuschlagsstunden = Stunden × Zuschlag">Zuschlag (h)</th>'
                           '<th>Hinweis</th>') if zs_erg else ""
             summen_z = ""
@@ -5876,6 +5933,7 @@ def reise_abschluss(code: str):
                     return (f"<tr><td><b>{name}</b></td>"
                             f'<td style="text-align:right;font-family:monospace">{zs.stunden_text(p["reise"]["min"])}</td>'
                             f'<td style="text-align:right;font-family:monospace">{zs.stunden_text(p["arbeit"]["min"])}</td>'
+                            f'<td style="text-align:right;font-family:monospace">{zs.stunden_text(p["reise"]["pause"] + p["arbeit"]["pause"])}</td>'
                             f'<td style="text-align:right;font-family:monospace">{zs.stunden_text(ges["nacht"])}</td>'
                             f'<td style="text-align:right;font-family:monospace">{zs.stunden_text(ges["samstag"])}</td>'
                             f'<td style="text-align:right;font-family:monospace">{zs.stunden_text(ges["sonntag"])}</td>'
@@ -5889,13 +5947,14 @@ def reise_abschluss(code: str):
                 summen_z = f"""<div class="table-wrap" style="border-top:1px solid var(--border)">
                   <table>
                     <thead><tr><th>Summe</th><th style="text-align:right">Reise</th><th style="text-align:right">Arbeit</th>
-                      <th style="text-align:right">Nacht</th><th style="text-align:right">Samstag</th>
+                      <th style="text-align:right">Pause</th><th style="text-align:right">Nacht</th><th style="text-align:right">Samstag</th>
                       <th style="text-align:right">Sonntag</th><th style="text-align:right">Feiertag</th>
                       <th style="text-align:right">Zuschlag (h)</th><th>Stunden je Zuschlagssatz</th></tr></thead>
                     <tbody>{zeilen_p}</tbody>
                   </table>
                 </div>
                 <div style="padding:8px 16px;font-size:11px;color:var(--muted)">{zs.regeln_text(zs_cfg)}
+                  Reise und Arbeit sind die Stunden <b>nach Abzug der Pausen</b> (⚖ = gesetzliche Mindestpause ergänzt).
                   Zuschlagsstunden = Stunden × Zuschlag. Änderbar unter
                   <a href="/einstellungen/zuschlaege">Einstellungen › Zuschläge</a>.</div>"""
             zeiten_html = f"""<div class="card" style="margin-bottom:16px">
@@ -6153,7 +6212,8 @@ def abschluss_pdf_antwort(code: str, mit_originalen: bool = True, anlagen_namen:
         ende_zeit = g(vma_rows[-1],"tatsaechliche_uhrzeit",11) if vma_rows else None
 
         cur.execute(f"""SELECT kuerzel, datum, reise_beginn, reise_ende, arbeit_beginn, arbeit_ende,
-            reise_beginn_zone, reise_ende_zone, arbeit_beginn_zone, arbeit_ende_zone, land_code
+            reise_beginn_zone, reise_ende_zone, arbeit_beginn_zone, arbeit_ende_zone, land_code,
+            reise_pause_min, arbeit_pause_min
             FROM reisetage_person WHERE reise_code={P} ORDER BY kuerzel, datum""", (rcode,))
         zeiten_rows = cur.fetchall()
 
@@ -6267,7 +6327,8 @@ def abschluss_pdf_antwort(code: str, mit_originalen: bool = True, anlagen_namen:
             except Exception as ex_zs:
                 print(f"[Zuschlag] Auswertung nicht möglich: {ex_zs}")
             if zs_erg:
-                zeiten_daten = [["Datum","Kürzel","Reisezeit","Arbeitszeit","Reise","Arbeit","Nacht","Zuschl. (h)"]]
+                zeiten_daten = [["Datum","Kürzel","Reisezeit","Arbeitszeit","Reise","Arbeit","Pause","Nacht","Zuschl. (h)"]]
+                pause_ergaenzt_pdf = False
                 hinweise_pdf = []
                 for i_z, z in enumerate(zeiten_rows):
                     tz = zs_erg["tage"][i_z]
@@ -6280,13 +6341,18 @@ def abschluss_pdf_antwort(code: str, mit_originalen: bool = True, anlagen_namen:
                         f"{g(z,'arbeit_beginn',4) or '–'} – {g(z,'arbeit_ende',5) or '–'}",
                         zs.stunden_text(tz["reise"]["min"]) if tz["reise"]["min"] else "–",
                         zs.stunden_text(tz["arbeit"]["min"]) if tz["arbeit"]["min"] else "–",
+                        (zs.stunden_text(tz["pause"]["gesamt"]) + ("*" if tz["pause"]["ergaenzt"] else "")) if tz["pause"]["gesamt"] else "–",
                         zs.stunden_text(nacht_z) if nacht_z else "–",
                         zs.zuschlag_stunden_text(zus_z) if zus_z else "–"])
+                    if tz["pause"]["ergaenzt"]:
+                        pause_ergaenzt_pdf = True
                     for h_z in tz["hinweise"]:
                         hinweise_pdf.append(f"{fmt_date(g(z,'datum',1))} {g(z,'kuerzel',0)}: {h_z}")
-                zeiten_tbl = Table(zeiten_daten, colWidths=[30*mm,13*mm,26*mm,26*mm,15*mm,15*mm,15*mm,22*mm])
+                zeiten_tbl = Table(zeiten_daten, colWidths=[28*mm,12*mm,24*mm,24*mm,14*mm,14*mm,14*mm,14*mm,19*mm])
                 zeiten_tbl.setStyle(tbl_style(fusszeile=False))
                 story.append(zeiten_tbl)
+                if pause_ergaenzt_pdf:
+                    story.append(Paragraph(esc("* gesetzliche Mindestpause (§ 4 ArbZG) ergänzt. Reise und Arbeit sind die Stunden nach Abzug der Pausen."), styles["Normal"]))
                 for h_pdf in hinweise_pdf:
                     story.append(Paragraph(esc("Hinweis: " + h_pdf), styles["Normal"]))
                 for z_zone in zeiten_rows:
@@ -6295,7 +6361,7 @@ def abschluss_pdf_antwort(code: str, mit_originalen: bool = True, anlagen_namen:
                     if zh:
                         story.append(Paragraph(esc(f"Zeitzone {fmt_date(zd['datum'])} {zd['kuerzel']}: {zh}"), styles["Normal"]))
                 story.append(Spacer(1, 3*mm))
-                summe_daten = [["Summe","Reise","Arbeit","Nacht","Samstag","Sonntag","Feiertag","Zuschl. (h)"]]
+                summe_daten = [["Summe","Reise","Arbeit","Pause","Nacht","Samstag","Sonntag","Feiertag","Zuschl. (h)"]]
                 je_satz_zeilen = []
                 def _summe_zeile(name, p):
                     ges = {k: p["reise"][k] + p["arbeit"][k] for k in ("min", "nacht", "samstag", "sonntag", "feiertag", "zuschlag")}
@@ -6303,6 +6369,7 @@ def abschluss_pdf_antwort(code: str, mit_originalen: bool = True, anlagen_namen:
                     for satz_k, mi_k in p["arbeit"]["je_satz"].items():
                         je_satz[satz_k] = je_satz.get(satz_k, 0) + mi_k
                     summe_daten.append([zelle(name), zs.stunden_text(p["reise"]["min"]), zs.stunden_text(p["arbeit"]["min"]),
+                                        zs.stunden_text(p["reise"]["pause"] + p["arbeit"]["pause"]),
                                         zs.stunden_text(ges["nacht"]), zs.stunden_text(ges["samstag"]),
                                         zs.stunden_text(ges["sonntag"]), zs.stunden_text(ges["feiertag"]),
                                         zs.zuschlag_stunden_text(ges["zuschlag"])])
@@ -6311,19 +6378,21 @@ def abschluss_pdf_antwort(code: str, mit_originalen: bool = True, anlagen_namen:
                     _summe_zeile(str(kz_p), p)
                 if len(zs_erg["personen"]) > 1:
                     _summe_zeile("Gesamt", zs_erg["gesamt"])
-                summe_tbl = Table(summe_daten, colWidths=[24*mm,20*mm,20*mm,20*mm,20*mm,20*mm,20*mm,22*mm])
+                summe_tbl = Table(summe_daten, colWidths=[22*mm,17*mm,17*mm,17*mm,17*mm,17*mm,17*mm,17*mm,21*mm])
                 summe_tbl.setStyle(tbl_style(fusszeile=False))
                 story.append(summe_tbl)
                 story.append(Paragraph(esc("Stunden je Zuschlagssatz – " + " | ".join(je_satz_zeilen)), styles["Normal"]))
                 story.append(Paragraph(esc(zs.regeln_text(zs_cfg) + " Zuschlagsstunden = Stunden × Zuschlag."), styles["Normal"]))
             else:
-                zeiten_daten = [["Datum","Kürzel","Reisezeit","Arbeitszeit"]]
+                zeiten_daten = [["Datum","Kürzel","Reisezeit","Arbeitszeit","Pause (Min.)"]]
                 for z in zeiten_rows:
+                    zd_p = _zeiten_zeile(z)
+                    pause_p = " / ".join(str(x) for x in (zd_p["reise_pause_min"], zd_p["arbeit_pause_min"]) if x) or "–"
                     zeiten_daten.append([
                         fmt_date(g(z,"datum",1)), zelle(g(z,"kuerzel",0)),
                         f"{g(z,'reise_beginn',2) or '–'} – {g(z,'reise_ende',3) or '–'}",
-                        f"{g(z,'arbeit_beginn',4) or '–'} – {g(z,'arbeit_ende',5) or '–'}"])
-                zeiten_tbl = Table(zeiten_daten, colWidths=[28*mm,20*mm,45*mm,45*mm])
+                        f"{g(z,'arbeit_beginn',4) or '–'} – {g(z,'arbeit_ende',5) or '–'}", pause_p])
+                zeiten_tbl = Table(zeiten_daten, colWidths=[28*mm,20*mm,40*mm,40*mm,25*mm])
                 zeiten_tbl.setStyle(tbl_style(fusszeile=False))
                 story.append(zeiten_tbl)
                 for z_zone in zeiten_rows:
@@ -9671,7 +9740,8 @@ def reise_detail(code: str, request: Request):
         termin_rows = cur.fetchall()
         # Angaben der Reisenden aus dem Portal (Zeiten, Notizen, Kilometer) – werden im Tagesverlauf mit angezeigt
         try:
-            cur.execute(f"""SELECT kuerzel, datum, reise_beginn, reise_ende, arbeit_beginn, arbeit_ende, notiz
+            cur.execute(f"""SELECT kuerzel, datum, reise_beginn, reise_ende, arbeit_beginn, arbeit_ende, notiz,
+                            reise_pause_min, arbeit_pause_min
                             FROM reisetage_person WHERE reise_code = {P} ORDER BY kuerzel, datum""", (rcode,))
             portal_zeilen = cur.fetchall()
             cur.execute(f"""SELECT kuerzel, kennzeichen, km FROM kilometer_fahrten
@@ -10208,6 +10278,12 @@ def reise_detail(code: str, request: Request):
                 za = " – ".join(x for x in (get(pz, "arbeit_beginn", 4), get(pz, "arbeit_ende", 5)) if x)
                 if zr: teile.append("Reise " + _bw_e(zr))
                 if za: teile.append("Arbeit " + _bw_e(za))
+                for _pf, _pn, _pi in (("reise_pause_min", "Pause Reise", 7), ("arbeit_pause_min", "Pause Arbeit", 8)):
+                    try:
+                        _pv = get(pz, _pf, _pi)
+                    except (KeyError, IndexError):
+                        _pv = None
+                    if _pv: teile.append(f"{_pn} {int(_pv)} Min.")
                 if get(pz, "notiz", 6): teile.append("„" + _bw_e(get(pz, "notiz", 6)) + "“")
                 if teile:
                     portal_html += (f'<div style="font-size:11px;color:var(--muted);margin-top:6px">'
@@ -10318,6 +10394,7 @@ def reise_detail(code: str, request: Request):
         {vorbereitung_html}
         {_zusatz_karte_fuer_reise(rcode) if ist_organisator(request) else ""}
         {_erk_karte_fuer_reise(rcode, request) if ist_organisator(request) else ""}
+        {unterschr.karte_fuer_reise(rcode, request) if ist_organisator(request) else ""}
         <div style="display:flex;align-items:flex-start;gap:16px;margin-bottom:20px;flex-wrap:wrap">
           <div style="flex:1">
             <div style="font-family:monospace;font-size:13px;color:var(--muted);margin-bottom:4px">{rcode}</div>
@@ -11383,10 +11460,18 @@ def vma_uebersicht(ok: str = "", fehler: str = "", laender: str = "", staedte: s
 
 
 def _zeiten_zeile(z) -> dict:
-    """Eine Zeile aus reisetage_person (Reihenfolge: kuerzel, datum, 4 Zeiten, 4 Zonen, land_code) als Dict."""
+    """Eine Zeile aus reisetage_person (Reihenfolge: kuerzel, datum, 4 Zeiten, 4 Zonen, land_code,
+    Pause Reisezeit, Pause Arbeitszeit) als Dict. Fehlende Spalten ergeben None."""
     namen = ("kuerzel", "datum", "reise_beginn", "reise_ende", "arbeit_beginn", "arbeit_ende",
-             "reise_beginn_zone", "reise_ende_zone", "arbeit_beginn_zone", "arbeit_ende_zone", "land_code")
-    return {n: (z[n] if hasattr(z, "keys") else z[i]) for i, n in enumerate(namen)}
+             "reise_beginn_zone", "reise_ende_zone", "arbeit_beginn_zone", "arbeit_ende_zone", "land_code",
+             "reise_pause_min", "arbeit_pause_min")
+    erg = {}
+    for i, n in enumerate(namen):
+        try:
+            erg[n] = z[n] if hasattr(z, "keys") else z[i]
+        except (KeyError, IndexError):
+            erg[n] = None
+    return erg
 
 
 # ── Reisenden-Portal (Selbstbedienung, ohne Login, per Token) ─────────────────
@@ -11461,13 +11546,15 @@ def _portal_banner(request: Request) -> str:
         return ""
     meldungen = []
     for c in qp.getlist("f")[:20]:
-        m = re.fullmatch(r"([tsk])(\d{1,8})", c or "")
+        m = re.fullmatch(r"([tskp])(\d{1,8})", c or "")
         if not m:
             continue
         art, zahl = m.group(1), m.group(2)
-        if art in ("t", "s") and len(zahl) == 8:
+        if art in ("t", "s", "p") and len(zahl) == 8:
             d = f"{zahl[6:8]}.{zahl[4:6]}.{zahl[0:4]}"
-            if art == "t":
+            if art == "p":
+                meldungen.append(f"Reisetag {d}: Eine Pause war keine ganze Zahl von 0 bis 600 Minuten – dieser Tag wurde nicht gespeichert.")
+            elif art == "t":
                 meldungen.append(f"Reisetag {d}: Eine Uhrzeit war nicht lesbar – dieser Tag wurde nicht gespeichert.")
             else:
                 meldungen.append(f"Reisetag {d}: Konnte nicht gespeichert werden. Bitte noch einmal versuchen.")
@@ -11510,6 +11597,9 @@ def portal_ansicht(token: str, request: Request):
         reise_beginn = g(t,"reise_beginn",11) or ""; reise_ende = g(t,"reise_ende",12) or ""
         arbeit_beginn = g(t,"arbeit_beginn",13) or ""; arbeit_ende = g(t,"arbeit_ende",14) or ""
         notiz = g(t,"notiz",15) or ""
+        pause_r = g(t,"reise_pause_min",20); pause_a = g(t,"arbeit_pause_min",21)
+        pause_r = "" if pause_r in (None, "") else int(pause_r)
+        pause_a = "" if pause_a in (None, "") else int(pause_a)
 
         wt = wochentage[vd.weekday()]
         halb_txt = ' <span style="font-size:10px;background:#fef3c7;color:#92400e;padding:1px 7px;border-radius:10px">½ Satz</span>' if ist_halb else ""
@@ -11543,6 +11633,12 @@ def portal_ansicht(token: str, request: Request):
             {zeit_zeile("reise_ende", "Reiseende (Uhrzeit)", reise_ende, zone_re)}
             {zeit_zeile("arbeit_beginn", "Arbeitsbeginn", arbeit_beginn, zone_ab)}
             {zeit_zeile("arbeit_ende", "Arbeitsende", arbeit_ende, zone_ae)}
+            <div style="display:flex;gap:10px;margin-bottom:10px">
+              <div class="form-group" style="margin:0;flex:1"><label style="font-size:12px">⏸ Pause Reisezeit (Min.)</label>
+                <input type="number" inputmode="numeric" min="0" max="600" step="5" name="pause_reise_{tid}" value="{pause_r}" placeholder="–"></div>
+              <div class="form-group" style="margin:0;flex:1"><label style="font-size:12px">⏸ Pause Arbeitszeit (Min.)</label>
+                <input type="number" inputmode="numeric" min="0" max="600" step="5" name="pause_arbeit_{tid}" value="{pause_a}" placeholder="–"></div>
+            </div>
             <div class="form-group"><label style="font-size:12px">Notiz (optional)</label>
               <input type="text" name="notiz_{tid}" value="{notiz_e}" placeholder="z.B. Verspätung, Besonderheiten"></div>
           </div>
@@ -11603,6 +11699,10 @@ def portal_ansicht(token: str, request: Request):
           wähle sie im Menü neben der Uhrzeit. <b>Zum Schluss einmal unten auf
           „Alle Änderungen speichern“ tippen</b> – das gilt für alle Tage und die Kilometer
           zusammen. Du kannst die Angaben jederzeit über diesen Link wieder ändern.</p>
+        <p style="font-size:13px;margin-top:6px">
+          <b>Pausen:</b> Die gesetzliche Mindestpause (über 6 Stunden 30 Minuten, über 9 Stunden 45 Minuten)
+          wird automatisch abgezogen – dazu musst du nichts eintragen. Hast du <b>länger</b> Pause gemacht,
+          trage die Minuten bei „Pause“ ein.</p>
         <a href="/portal/{token}/beleg-hochladen" class="btn btn-primary"
            style="width:100%;display:block;text-align:center;margin-top:12px">📎 Beleg hochladen</a>
         <a href="/portal/{token}/anleitung" class="btn btn-secondary"
@@ -11871,6 +11971,8 @@ async def portal_tag_speichern(token: str, tag_id: int, request: Request):
             (form.get("reise_beginn") or "").strip(), (form.get("reise_ende") or "").strip(),
             (form.get("arbeit_beginn") or "").strip(), (form.get("arbeit_ende") or "").strip(),
             (form.get("notiz") or "").strip(),
+            pausen=((pause_normalisieren(form.get("pause_reise"))[0], pause_normalisieren(form.get("pause_arbeit"))[0])
+                    if ("pause_reise" in form or "pause_arbeit" in form) else None),
         )
     except Exception as e:
         # Ein Reisender soll bei einem Server-Fehler nie einen nackten
@@ -13542,6 +13644,12 @@ def reise_erklaerung_pdf(code: str, kuerzel: str, request: Request):
     if not ist_organisator(request):
         return _erk_nur_org()
     return _erk_pdf_antwort(code.upper(), kuerzel)
+
+
+# ── v3.88: Einwilligung, Quittung Barauszahlung, Gegenzeichnung Projektleiter, Tablet (eigenes Modul) ──
+from types import SimpleNamespace as _NS
+unterschr.registrieren(app, _NS(shell=shell, portal_shell=portal_shell, css=_BW_CSS, sig_js=_BW_SIG_JS,
+                                client_ip=_bw_client_ip, ist_organisator=ist_organisator))
 
 
 def _erk_einstellungen_seite(cfg: dict, ok: str = "", fehler: list | None = None, test_adresse: str = "") -> str:
@@ -16051,6 +16159,9 @@ def einstellungen_uebersicht(request: Request):
          "einstellen.", "/einstellungen/zuschlaege"),
         ("🍽", "Zusatzbelege Verpflegung", "Unterschriebener Zusatzbeleg (Anwesende, Anlass) zu jedem Restaurantbeleg: "
          "für welche Reisen, Testbetrieb oder Echtbetrieb, Test-Adresse.", "/einstellungen/zusatzbeleg"),
+        ("📱", "Tablet", "Startseite für das Tablet: Beleg scannen, Einwilligung, Quittung und Abrechnung unterschreiben lassen.", "/tablet"),
+        ("🔏", "Einwilligung (DSGVO)", "Einwilligung der Mitarbeiter in die digitale Zusendung persönlicher Links (auch an private Adressen), Widerruf, "
+         "Schalter „Pflicht“.", "/einwilligung"),
         ("✍", "Erklärung und Freigabe", "Unterschrift des Reisenden unter die Abrechnung (gezeichnet, mit Mail-Code) und Freigabe durch einen "
          "zweiten Organisator, bevor die Reise an Habel geht.", "/einstellungen/erklaerung"),
         ("📎", "Reise-PDFs", "PDF-Dokumente, die in jede Reisemappe gehören (z. B. Kopie der Krankenversicherung) – "

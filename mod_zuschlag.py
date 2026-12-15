@@ -40,6 +40,12 @@ BUNDESLAENDER = {
 }
 MAX_STUNDEN_OHNE_HINWEIS = 16
 
+# Gesetzliche Mindestpause (§ 4 ArbZG): mehr als 6 Stunden = 30 Minuten, mehr als 9 Stunden = 45 Minuten.
+# Grundlage ist die Reise- und Arbeitszeit des Tages zusammen (ohne Pausen gerechnet).
+PAUSE_GRENZE_1, PAUSE_MIN_1 = 6 * 60, 30
+PAUSE_GRENZE_2, PAUSE_MIN_2 = 9 * 60, 45
+PAUSE_MAX_EINGABE = 600
+
 
 # ── Einstellungen ───────────────────────────────────────────────────────────────
 
@@ -263,12 +269,12 @@ def zuschlag_prozent(art: str, tagesart_: str, nacht: bool, c: dict) -> float:
 
 
 def _leer() -> dict:
-    return {"min": 0, "nacht": 0, "samstag": 0, "sonntag": 0, "feiertag": 0, "zuschlag": 0.0, "je_satz": {}}
+    return {"min": 0, "nacht": 0, "samstag": 0, "sonntag": 0, "feiertag": 0, "zuschlag": 0.0, "je_satz": {}, "pause": 0}
 
 
 def _addieren(summe: dict, teil: dict) -> None:
-    for k in ("min", "nacht", "samstag", "sonntag", "feiertag"):
-        summe[k] += teil[k]
+    for k in ("min", "nacht", "samstag", "sonntag", "feiertag", "pause"):
+        summe[k] += teil.get(k, 0)
     summe["zuschlag"] += teil["zuschlag"]
     for satz, mi in teil["je_satz"].items():
         summe["je_satz"][satz] = summe["je_satz"].get(satz, 0) + mi
@@ -322,9 +328,78 @@ def intervall_berechnen(tag: date, von, bis, art: str, c: dict, cache: dict | No
     return erg
 
 
+# ── Pausen ──────────────────────────────────────────────────────────────────────
+
+def mindestpause(minuten: int) -> int:
+    """Gesetzliche Mindestpause in Minuten für eine Arbeitszeit von 'minuten' (ohne Pausen gerechnet)."""
+    if minuten > PAUSE_GRENZE_2:
+        return PAUSE_MIN_2
+    if minuten > PAUSE_GRENZE_1:
+        return PAUSE_MIN_1
+    return 0
+
+
+def pause_zahl(wert) -> int:
+    """Eingetragene Pause in Minuten (ganze Zahl 0 bis 600); leer, negativ oder unlesbar = 0."""
+    try:
+        v = int(float(str(wert).strip().replace(",", ".")))
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(v, PAUSE_MAX_EINGABE))
+
+
+def _kuerzen(erg: dict, pause: int) -> dict:
+    """Zieht 'pause' Minuten anteilig von allen Teilen eines Intervall-Ergebnisses ab (Nacht, Samstag,
+    Sonntag, Feiertag und Minuten je Zuschlagssatz). Die Summe der Sätze bleibt gleich der Dauer, der
+    Zuschlag wird aus den gekürzten Minuten neu gerechnet."""
+    pause = max(0, min(int(pause), erg["min"]))
+    if pause == 0 or erg["min"] == 0:
+        return erg
+    neu = erg["min"] - pause
+    f = neu / erg["min"]
+    out = _leer()
+    out["min"] = neu
+    out["pause"] = pause
+    for k in ("nacht", "samstag", "sonntag", "feiertag"):
+        out[k] = int(round(erg[k] * f))
+    saetze = sorted(erg["je_satz"].items())
+    roh = [m * f for _, m in saetze]
+    teil = [int(x) for x in roh]
+    rest = neu - sum(teil)
+    for i in sorted(range(len(roh)), key=lambda i: roh[i] - int(roh[i]), reverse=True)[:max(rest, 0)]:
+        teil[i] += 1
+    out["je_satz"] = {sa: t for (sa, _), t in zip(saetze, teil) if t > 0}
+    out["zuschlag"] = sum(sa / 100.0 * t for sa, t in out["je_satz"].items())
+    return out
+
+
+def pausen_anwenden(reise: dict, arbeit: dict, pause_reise, pause_arbeit) -> tuple:
+    """Zieht die Pausen eines Tages ab. Eingetragene Pausen gelten immer; fehlt dazu noch die gesetzliche
+    Mindestpause (aus Reise- + Arbeitszeit des Tages), wird der Rest von der Arbeitszeit abgezogen, ist die
+    nicht lang genug, von der Reisezeit. Ergebnis: (Reise, Arbeit, Info) mit
+    Info = {reise, arbeit, gesamt, mindest, ergaenzt, zu_lang}."""
+    r_brutto, a_brutto = reise["min"], arbeit["min"]
+    ein_r, ein_a = pause_zahl(pause_reise), pause_zahl(pause_arbeit)
+    p_r, p_a = min(ein_r, r_brutto), min(ein_a, a_brutto)
+    zu_lang = [n for n, e, b in (("Reisezeit", ein_r, r_brutto), ("Arbeitszeit", ein_a, a_brutto)) if e > b]
+    vorher = p_r + p_a
+    mind = mindestpause(r_brutto + a_brutto)
+    fehlt = max(0, mind - vorher)
+    if fehlt:
+        x = min(fehlt, a_brutto - p_a)
+        p_a += x
+        fehlt -= x
+    if fehlt:
+        y = min(fehlt, r_brutto - p_r)
+        p_r += y
+    info = {"reise": p_r, "arbeit": p_a, "gesamt": p_r + p_a, "mindest": mind,
+            "ergaenzt": (p_r + p_a) - vorher, "zu_lang": zu_lang}
+    return _kuerzen(reise, p_r), _kuerzen(arbeit, p_a), info
+
+
 def zeiten_auswerten(zeilen: list, cfg_text: dict) -> dict:
     """zeilen: [{kuerzel, datum, reise_beginn, reise_ende, arbeit_beginn, arbeit_ende,
-    optional land_code und <feld>_zone je Uhrzeit}, ...].
+    optional land_code, <feld>_zone je Uhrzeit sowie reise_pause_min und arbeit_pause_min}, ...].
     Ergebnis: {"tage": [je Zeile: Reise/Arbeit-Ergebnis + Hinweis], "personen": {kuerzel: Summe}, "gesamt": Summe}."""
     c = konfiguration(cfg_text)
     cache: dict = {}
@@ -353,7 +428,11 @@ def zeiten_auswerten(zeilen: list, cfg_text: dict) -> dict:
                 hinweise.append(f"{name}: Zeit nicht lesbar oder Beginn gleich Ende")
             elif erg["min"] > MAX_STUNDEN_OHNE_HINWEIS * 60:
                 hinweise.append(f"{name}: mehr als {MAX_STUNDEN_OHNE_HINWEIS} Stunden, bitte prüfen")
-        tage.append({"kuerzel": z.get("kuerzel"), "datum": d, "reise": reise, "arbeit": arbeit,
+        # Pausen abziehen (eingetragene und gesetzliche Mindestpause); Prüfungen oben laufen auf der Bruttozeit
+        reise, arbeit, pause = pausen_anwenden(reise, arbeit, z.get("reise_pause_min"), z.get("arbeit_pause_min"))
+        for name in pause["zu_lang"]:
+            hinweise.append(f"Pause {name}: länger als die {name} selbst, bitte prüfen")
+        tage.append({"kuerzel": z.get("kuerzel"), "datum": d, "reise": reise, "arbeit": arbeit, "pause": pause,
                      "tagesart": tagesart(d, c, cache), "hinweise": hinweise})
         p = personen.setdefault(z.get("kuerzel"), {"reise": _leer(), "arbeit": _leer()})
         _addieren(p["reise"], reise)
@@ -392,4 +471,6 @@ def regeln_text(cfg_text: dict) -> str:
             f"Feiertag {_zahl_text(c['zuschlag_feiertag'])} % ({BUNDESLAENDER[c['bundesland']]}), "
             f"Nacht {_zahl_text(c['zuschlag_nacht'])} % von {nb // 60:02d}:{nb % 60:02d} bis {tb // 60:02d}:{tb % 60:02d} Uhr, "
             f"{'addiert' if c['kombination'] == 'addieren' else 'nur der höchste Zuschlag'}. "
+            "Pausen: Die gesetzliche Mindestpause (§ 4 ArbZG: über 6 Std. 30 Min., über 9 Std. 45 Min., Reise- und Arbeitszeit "
+            "des Tages zusammen) wird immer abgezogen; längere Pausen laut Eingabe des Reisenden. "
             "Uhrzeiten gelten als Ortszeit des Reiselandes, außer es ist eine andere Zeitzone angegeben.")

@@ -650,6 +650,17 @@ def _sende(db, cfg: dict, person: dict, betreff: str, text: str) -> dict:
     return res
 
 
+def _sende_link(db, cfg: dict, person: dict, betreff: str, text: str) -> dict:
+    """Wie _sende, aber für Mails mit persönlichem Link: Im Echtbetrieb nur, wenn die Einwilligung vorliegt
+    (falls der Schalter „Pflicht“ auf der Seite Einwilligung an ist). Im Testbetrieb geht nichts an die Person."""
+    if echtbetrieb(cfg):
+        import mod_einwilligung as einw
+        grund = einw.sperre(person.get("kuerzel") or "", person.get("email") or "", db)
+        if grund:
+            return {"fehler": grund}
+    return _sende(db, cfg, person, betreff, text)
+
+
 def _portal_link(rcode: str, kuerzel: str) -> str:
     import mod_portal
     basis = mod_portal.basis_url()
@@ -877,7 +888,7 @@ def zurueckgeben(db, rcode: str, kuerzel: str, pruefer_kuerzel: str, pruefer_nam
         link = _portal_link(rcode, kuerzel)
         if person and link:
             betreff, text = mail_aufforderung(person, rcode, _reise_titel(db, rcode), link, False, zurueck_grund=grund)
-            _sende(db, cfg, person, betreff, text)
+            _sende_link(db, cfg, person, betreff, text)
     except Exception as ex:
         print(f"[Erklärung] Mail nach Rückgabe {rcode}/{kuerzel} nicht gesendet: {ex}")
 
@@ -947,7 +958,7 @@ def lauf(reise_code: str | None = None, sofort: bool = False) -> dict:
                 _setzen(db, code, p["kuerzel"], versuch_am=_iso(jetzt)); db.commit()
                 betreff, text = mail_aufforderung(p, code, _reise_titel(db, code), link, erinnerung,
                                                   zurueck_grund=(row.get("zurueck_grund") or "") if s["zustand"] == ST_ZURUECK else "")
-                res = _sende(db, cfg, p, betreff, text)
+                res = _sende_link(db, cfg, p, betreff, text)
                 if res.get("ok"):
                     if erinnerung:
                         _setzen(db, code, p["kuerzel"], erinnert_am=_iso(jetzt), anzahl=int(row.get("anzahl") or 0) + 1)
